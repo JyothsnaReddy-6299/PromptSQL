@@ -14,16 +14,18 @@ Provides:
 """
 
 import json
+import logging
 import re
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Set
 import sqlglot
 from sqlglot import exp
 from sqlalchemy import inspect, text
 from sqlalchemy.engine import Engine
 
+from app.core.config import get_settings
 from app.database.connection import engine, SessionLocal
 from app.models.conversation_context import ConversationContext
 from app.services.privacy_redactor import redact_text_for_ai
@@ -95,6 +97,49 @@ class ResolvedAnalyticsRequest:
     visualization_plan: Optional[Dict[str, Any]] = None
     resolved_intent: str = "analytics"
     preserved_fields: Dict[str, Any] = field(default_factory=dict)
+    classification: str = "INDEPENDENT"
+    debug_info: Dict[str, Any] = field(default_factory=dict)
+
+
+logger = logging.getLogger("promptsql.context_resolution")
+
+
+def _log_context_resolution_debug(
+    classification: str,
+    previous_intent: Optional[str],
+    detected_intent: str,
+    preserved_fields: List[str],
+    modified_fields: List[str],
+    resolved_question: str,
+    reason: str = ""
+) -> Dict[str, Any]:
+    """
+    Records structured classification and field-resolution visibility for development
+    debugging without exposing raw sensitive literals or technical internals to the UI.
+    """
+    safe_resolved_q = _sanitize_context_string(resolved_question) or ""
+    debug_payload = {
+        "classification": classification,
+        "previous_intent": previous_intent or "NONE",
+        "detected_intent": detected_intent,
+        "preserved_fields": preserved_fields,
+        "modified_fields": modified_fields,
+        "resolved_question": safe_resolved_q,
+        "reason": reason,
+    }
+    try:
+        if not get_settings().is_production:
+            msg = (
+                f"[CONTEXT RESOLUTION] classification={classification} | "
+                f"prev_intent={debug_payload['previous_intent']} -> detected_intent={detected_intent} | "
+                f"preserved={preserved_fields} | modified={modified_fields} | "
+                f"reason={reason} | resolved_q={safe_resolved_q}"
+            )
+            logger.debug(msg)
+            print(msg)
+    except Exception:
+        pass
+    return debug_payload
 
 
 # ---------------------------------------------------------------------------
@@ -1074,19 +1119,127 @@ def _is_ambiguous_vague_followup(q_lower: str) -> bool:
     return False
 
 
+def _has_anaphora_reference(q_lower: str) -> bool:
+    """
+    Returns True when the question contains explicit linguistic references to a prior
+    query or result (e.g. 'it', 'the same', 'those', 'previous result', 'instead').
+    """
+    if re.search(r"\b(it|its|the same|same|those|these|above|previous result|previous one|instead)\b", q_lower):
+        return True
+    # Standalone pronoun 'this' / 'that' referencing prior output (not 'this month', 'this dataset')
+    if re.search(r"\b(compare|filter|sort|group|plot|visualize|show|change|convert)\s+(this|that)\b", q_lower):
+        return True
+    return False
+
+
+def _extract_question_signals(
+    q_lower: str,
+    schema_cols: List[Dict[str, Any]]
+) -> Dict[str, Any]:
+    """
+    Extracts semantic intent signals (aggregations, numeric metric columns,
+    grouping dimensions, temporal markers, and filter/sort/limit modifiers) from
+    an incoming question relative to the active schema.
+    """
+    has_anaphora = _has_anaphora_reference(q_lower)
+
+    aggregations: Set[str] = set()
+    if re.search(r"\b(average|avg|mean)\b", q_lower):
+        aggregations.add("AVG")
+    if re.search(r"\b(total|sum)\b", q_lower):
+        aggregations.add("SUM")
+    if re.search(r"\b(count|how many|number of)\b", q_lower):
+        aggregations.add("COUNT")
+    if re.search(r"\b(maximum|max)\b", q_lower):
+        aggregations.add("MAX")
+    if re.search(r"\b(minimum|min)\b", q_lower):
+        aggregations.add("MIN")
+
+    # Separate dimension-introducing clauses ('by X', 'for each X', 'per X', 'which X has/had')
+    dim_phrases: List[str] = []
+    for m in re.finditer(r"\b(?:for\s+each|per|by|across|group(?:ed)?\s+by)\s+([a-z0-9_\s]+?)(?:\s+(?:with|where|only|in|from|and|as|sorted|ordered|top|limit)|[?.!]|$)", q_lower):
+        phrase = m.group(1).strip()
+        if phrase and phrase not in ("highest to lowest", "lowest to highest", "asc", "desc"):
+            dim_phrases.append(phrase)
+
+    which_match = re.search(r"\bwhich\s+([a-z0-9_]+)\s+(?:had|has|was|is)\b", q_lower)
+    which_subject = which_match.group(1).strip() if which_match else None
+    if which_subject and which_subject not in ("one",):
+        dim_phrases.append(which_subject)
+
+    # Identify schema metric/numeric columns mentioned outside pure grouping phrases
+    q_without_dims = re.sub(r"\b(?:for\s+each|per|by|across|group(?:ed)?\s+by)\s+[a-z0-9_]+", " ", q_lower)
+    q_tokens = set(re.findall(r"[a-z0-9_]+", q_without_dims))
+    # Add singularized tokens
+    for tok in list(q_tokens):
+        if tok.endswith("s") and len(tok) > 3:
+            q_tokens.add(tok[:-1])
+
+    metric_cols: List[str] = []
+    numeric_types = ("int", "decimal", "numeric", "float", "double", "real", "bigint", "smallint")
+    for col in schema_cols:
+        cname = col["name"]
+        clower = cname.lower()
+        ctype = str(col.get("type", "")).lower()
+        # Skip generic IDs when identifying measures
+        if clower in ("id", "order_id", "customer_id", "user_id") or clower.endswith("_id"):
+            continue
+        is_num = any(nt in ctype for nt in numeric_types)
+        if not is_num:
+            continue
+        c_tokens = set(re.findall(r"[a-z0-9]+", clower))
+        if clower in q_without_dims or clower.replace("_", " ") in q_without_dims or (c_tokens & q_tokens):
+            metric_cols.append(cname)
+
+    # Also detect common conceptual metric nouns if schema column uses alias (e.g. 'revenue' -> 'total_amount')
+    for m_word in ("revenue", "sales", "salary", "quantity", "amount", "discount", "profit", "cost", "price", "score"):
+        if re.search(rf"\b{m_word}\b", q_without_dims) and not any(m_word in mc.lower() for mc in metric_cols):
+            metric_cols.append(m_word)
+
+    # Check if dimension phrases match schema columns or temporal units
+    temporal_units = {"month", "months", "monthly", "year", "years", "yearly", "quarter", "quarters", "quarterly", "week", "weekly", "day", "daily"}
+    matched_dims: List[str] = []
+    has_temporal_dim = bool(re.search(r"\b(month[- ]?wise|monthly|year[- ]?wise|yearly|quarter[- ]?wise|quarterly|week[- ]?wise|weekly|day[- ]?wise|daily|by\s+month|by\s+year|which\s+month|which\s+year)\b", q_lower))
+    has_non_temporal_dim = False
+    for dp in dim_phrases:
+        dp_words = set(dp.split())
+        if dp_words & temporal_units:
+            has_temporal_dim = True
+            continue
+        col_match = _match_schema_column_from_phrase(dp, schema_cols)
+        if col_match:
+            matched_dims.append(col_match)
+            has_non_temporal_dim = True
+        elif dp and dp not in ("highest to lowest", "lowest to highest"):
+            has_non_temporal_dim = True
+
+    return {
+        "has_anaphora": has_anaphora,
+        "aggregations": aggregations,
+        "metric_cols": metric_cols,
+        "matched_dims": matched_dims,
+        "has_temporal_dim": has_temporal_dim,
+        "has_non_temporal_dim": has_non_temporal_dim,
+        "has_explicit_dim": bool(matched_dims or has_temporal_dim or has_non_temporal_dim),
+        "has_explicit_metric": bool(aggregations or metric_cols),
+        "which_subject": which_subject,
+    }
+
+
 def _has_followup_markers(q_lower: str) -> bool:
     patterns = [
-        r"\b(it|its|that|this|the same|same|those|these|above|previous result|previous one)\b",
+        r"\b(it|its|the same|same|those|these|above|previous result|previous one|instead)\b",
+        r"\b(compare|filter|sort|group|plot|visualize|show|change|convert)\s+(this|that)\b",
         r"\b(month[- ]?wise|monthly|year[- ]?wise|yearly|quarter[- ]?wise|quarterly|week[- ]?wise|weekly|day[- ]?wise|daily)\b",
         r"^(show|break\s*down|group|split|view|display|compare)?\s*(the\s+same\s+)?(for\s+each|per|by|across)\b",
         r"\bfor each\b",
-        r"\binstead(\s+of)?\b",
         r"^(now\s+)?(filter|only|just|exclude|without|remove|clear|drop|reset)\b",
+        r"^(show|display|view|give|include|keep)\s+(only|just)\b",
         r"\bonly\s+(for|in|from|the)\b",
         r"^(sort|order|rank|arrange)\b",
         r"\b(highest\s+to\s+lowest|lowest\s+to\s+highest|descending|ascending)\b",
-        r"^(show\s+)?(only\s+)?(the\s+)?(top|bottom|first|last)\s+(\d+|one|two|three|four|five|six|seven|eight|nine|ten|fifteen|twenty)\b",
-        r"\bwhich\s+(month|year|quarter|day|one|category|product|department|city)\s+(had|has|was|is)\s+(the\s+)?(highest|lowest|most|least|best|worst)\b",
+        r"^(show|display)?\s*(only\s+)?(the\s+)?(top|bottom|first|last)\s+(\d+|one|two|three|four|five|six|seven|eight|nine|ten|fifteen|twenty)\b",
+        r"\bwhich\s+(month|year|quarter|day|one)\s+(had|has|was|is)\s+(the\s+)?(highest|lowest|most|least|best|worst)\b",
         r"\bcompare\s+(it|this|that)?\s*with\s+(the\s+)?previous\b",
         r"\b(what|how)\s+about\b",
         r"\b(previous|last)\s+(month|year|quarter|week|result)\b",
@@ -1097,14 +1250,12 @@ def _has_followup_markers(q_lower: str) -> bool:
 
 def _is_explicitly_independent(q_lower: str) -> bool:
     """
-    Detects clearly standalone questions even if they contain common words like 'top 5':
-    e.g., "List all employees", "How many customers live in Delhi?",
-    "What is the total quantity sold?", "Show total salary by office".
+    Detects clearly standalone questions when no prior context exists or when phrased
+    as complete standalone interrogatives without anaphora.
     """
-    if re.search(r"\b(it|its|that|this|the same|same|previous result|instead|now filter|remove.*filter|clear.*filter)\b", q_lower):
+    if _has_anaphora_reference(q_lower):
         return False
 
-    # Standalone complete interrogatives with explicit new subjects/metrics
     standalone_starts = (
         "how many ", "how much ", "list all ", "list ", "get all ",
         "what is the total ", "what is the average ", "what is the avg ",
@@ -1113,10 +1264,98 @@ def _is_explicitly_independent(q_lower: str) -> bool:
         "calculate the ", "show all ",
     )
     if q_lower.startswith(standalone_starts):
-        # Double-check it's not "What is the same..." or "Show all of it"
-        if not re.search(r"\b(same|it|that|above)\b", q_lower):
-            return True
+        return True
+
+    # "Which <entity> has/had..." is standalone unless asking about a temporal extremum
+    m_which = re.match(r"^which\s+([a-z0-9_]+)\b", q_lower)
+    if m_which and m_which.group(1) not in ("month", "year", "quarter", "day", "week", "one"):
+        return True
     return False
+
+
+def _classify_against_context(
+    q_lower: str,
+    ctx: ConversationState,
+    signals: Dict[str, Any],
+    requested_chart: Optional[str],
+) -> Tuple[str, str]:
+    """
+    Classifies an incoming question as 'INDEPENDENT' or 'FOLLOW_UP' relative to ctx
+    using semantic comparison of aggregations, metrics, dimensions, and anaphora.
+    Returns (classification, reason).
+    """
+    # 1. Pure chart switch -> FOLLOW_UP
+    if _is_pure_chart_switch(q_lower, requested_chart):
+        return "FOLLOW_UP", "Pure chart visualization switch referencing current results"
+
+    # 2. Explicit anaphora ("it", "the same", "instead", etc.) -> FOLLOW_UP
+    if signals["has_anaphora"]:
+        return "FOLLOW_UP", "Explicit anaphoric back-reference to previous turn"
+
+    # 3. Incomplete elliptical modifiers lacking a new analytical objective -> FOLLOW_UP
+    is_elliptical_filter = bool(
+        re.search(r"^(now\s+)?(filter|only|just|exclude|without|remove|clear|drop|reset)\b", q_lower)
+        or re.search(r"^(show|display|view|keep)\s+(only|just)\b", q_lower)
+        or re.search(r"\b(remove|clear|reset|drop)\b.*\bfilter", q_lower)
+    )
+    if is_elliptical_filter and not signals["aggregations"] and not signals["metric_cols"]:
+        return "FOLLOW_UP", "Filter modification without a new analytical objective"
+
+    if re.search(r"^(sort|order|rank|arrange)\b|\b(highest\s+to\s+lowest|lowest\s+to\s+highest|descending|ascending)\b", q_lower) and not signals["has_explicit_metric"]:
+        return "FOLLOW_UP", "Sorting modifier without new metric"
+
+    if re.search(r"^(show|display)?\s*(only\s+)?(the\s+)?(top|bottom|first|last)\s+(\d+|one|two|three|four|five|six|seven|eight|nine|ten|fifteen|twenty)\b", q_lower) and not signals["has_explicit_metric"]:
+        return "FOLLOW_UP", "Top/Bottom-N slice modifier preserving previous metric and grouping"
+
+    if re.search(r"\b(what|how)\s+about\b|\bcompare\s+with\s+(the\s+)?previous\b|\b(previous|last)\s+(month|year|quarter|week|result)\b", q_lower):
+        return "FOLLOW_UP", "Period shift or comparison referencing previous analysis"
+
+    # Bare grouping modifier with NO metric named (e.g. "Month-wise.", "By department.", "For each product.")
+    if signals["has_explicit_dim"] and not signals["has_explicit_metric"] and not signals["which_subject"]:
+        return "FOLLOW_UP", "Grouping dimension modifier without new metric"
+
+    # 4. Semantic divergence check -> INDEPENDENT when analytical objective changes!
+    prev_aggs = {a.upper() for a in (ctx.aggregations or [])}
+    prev_metrics_str = " ".join(ctx.metrics or []).lower()
+    prev_q_lower = (ctx.previous_question or "").lower()
+    prev_dims_str = " ".join(ctx.dimensions or []).lower()
+
+    # 4a. Different aggregation function (e.g., COUNT -> AVG, AVG -> COUNT, SUM -> COUNT)
+    if signals["aggregations"] and prev_aggs and not (signals["aggregations"] & prev_aggs):
+        return "INDEPENDENT", f"New aggregation {sorted(signals['aggregations'])} differs from previous {sorted(prev_aggs)}"
+
+    # 4b. Different metric column/concept introduced (e.g., revenue -> quantity, count -> quantity)
+    if signals["metric_cols"]:
+        new_metrics = []
+        for mc in signals["metric_cols"]:
+            mc_low = mc.lower()
+            in_prev = (mc_low in prev_metrics_str) or (mc_low in prev_q_lower)
+            if not in_prev:
+                new_metrics.append(mc)
+        if new_metrics and (len(new_metrics) == len(signals["metric_cols"])):
+            return "INDEPENDENT", f"Introduces new metric(s) {new_metrics} distinct from previous context"
+
+    # 4c. Temporal extremum over SAME metric & temporal dimension -> FOLLOW_UP
+    # (e.g. "What is the total revenue?" -> "Show it month-wise." -> "Which month had the highest revenue?")
+    if signals["which_subject"] in ("month", "year", "quarter", "day", "week"):
+        if not signals["aggregations"] or not prev_aggs or (signals["aggregations"] & prev_aggs):
+            return "FOLLOW_UP", "Temporal extremum query preserving active metric"
+
+    # 4d. Self-contained query with BOTH metric/aggregation AND a non-temporal dimension -> INDEPENDENT
+    # (e.g. "Show revenue by product" after "Show revenue by month",
+    #  "Which product has the highest average quantity per order?" after "Count orders by order_id")
+    if signals["has_explicit_metric"] and (signals["has_non_temporal_dim"] or signals["which_subject"]):
+        # Only keep as follow-up if it explicitly shares the EXACT same non-temporal dimension or has anaphora
+        return "INDEPENDENT", "Self-contained analytical request specifying its own metric and dimension"
+
+    # 4e. Explicit standalone question (e.g. "How many employees...", "What is the total...")
+    if _is_explicitly_independent(q_lower):
+        return "INDEPENDENT", "Standalone complete analytical question"
+
+    if not _has_followup_markers(q_lower):
+        return "INDEPENDENT", "No follow-up markers detected"
+
+    return "FOLLOW_UP", "Contextual follow-up marker matched"
 
 
 def _format_context_summary_for_prompt(
@@ -1182,6 +1421,15 @@ def resolve_conversational_request(
     # 1. Check ambiguous vague follow-ups immediately
     if _is_ambiguous_vague_followup(q_lower):
         sample_opts = [f"Group by {c}" for c in schema_col_names[:3]]
+        dbg = _log_context_resolution_debug(
+            classification="FOLLOW_UP",
+            previous_intent=ctx.resolved_intent if ctx else None,
+            detected_intent="clarification_required",
+            preserved_fields=[],
+            modified_fields=[],
+            resolved_question=clean_q,
+            reason="Ambiguous vague follow-up phrase",
+        )
         return ResolvedAnalyticsRequest(
             is_followup=True,
             resolved_question=clean_q,
@@ -1198,12 +1446,24 @@ def resolve_conversational_request(
                 "conversation_id": conversation_id,
                 "original_question": clean_q,
             },
+            classification="FOLLOW_UP",
+            debug_info=dbg,
         )
+
+    signals = _extract_question_signals(q_lower, schema_cols)
 
     # 2. If NO prior context exists in this conversation
     if not ctx or not ctx.previous_sql:
         if _has_followup_markers(q_lower) and not _is_explicitly_independent(q_lower):
-            # Missing prior context for an anaphoric follow-up ("Show it month-wise", "Top 5", etc.)
+            dbg = _log_context_resolution_debug(
+                classification="FOLLOW_UP",
+                previous_intent=None,
+                detected_intent="clarification_missing_context",
+                preserved_fields=[],
+                modified_fields=[],
+                resolved_question=clean_q,
+                reason="Follow-up marker detected without prior conversation context",
+            )
             return ResolvedAnalyticsRequest(
                 is_followup=True,
                 resolved_question=clean_q,
@@ -1223,34 +1483,65 @@ def resolve_conversational_request(
                     "conversation_id": conversation_id,
                     "original_question": clean_q,
                 },
+                classification="FOLLOW_UP",
+                debug_info=dbg,
             )
 
+        dbg = _log_context_resolution_debug(
+            classification="INDEPENDENT",
+            previous_intent=None,
+            detected_intent="independent",
+            preserved_fields=[],
+            modified_fields=["new_analysis"],
+            resolved_question=clean_q,
+            reason="Initial turn or no prior compatible context",
+        )
         return ResolvedAnalyticsRequest(
             is_followup=False,
             resolved_question=clean_q,
             requested_chart_type=requested_chart,
             resolved_intent="independent",
+            classification="INDEPENDENT",
+            debug_info=dbg,
         )
 
-    # 3. Prior context exists: Check if incoming question is explicitly independent
-    if _is_explicitly_independent(q_lower) and not requested_chart:
-        return ResolvedAnalyticsRequest(
-            is_followup=False,
+    # 3. Prior context exists: Semantic Independent vs. Follow-Up Classification
+    classification, class_reason = _classify_against_context(
+        q_lower=q_lower,
+        ctx=ctx,
+        signals=signals,
+        requested_chart=requested_chart,
+    )
+    if classification == "INDEPENDENT":
+        dbg = _log_context_resolution_debug(
+            classification="INDEPENDENT",
+            previous_intent=ctx.resolved_intent,
+            detected_intent="independent",
+            preserved_fields=[],
+            modified_fields=["metrics", "dimensions", "filters", "sort_order", "limit_value"],
             resolved_question=clean_q,
-            resolved_intent="independent",
+            reason=class_reason,
         )
-
-    # Check if question has ANY follow-up markers; if none, treat as independent
-    if not _has_followup_markers(q_lower):
         return ResolvedAnalyticsRequest(
             is_followup=False,
             resolved_question=clean_q,
             requested_chart_type=requested_chart,
             resolved_intent="independent",
+            classification="INDEPENDENT",
+            debug_info=dbg,
         )
 
     # 4. Handle pure chart-only follow-up ("Show it as a line graph", "Change it to a bar chart")
     if _is_pure_chart_switch(q_lower, requested_chart):
+        dbg = _log_context_resolution_debug(
+            classification="FOLLOW_UP",
+            previous_intent=ctx.resolved_intent,
+            detected_intent="chart_change",
+            preserved_fields=["metrics", "dimensions", "filters", "date_column", "sort_order", "limit_value"],
+            modified_fields=["visualization_type"],
+            resolved_question=ctx.previous_question or clean_q,
+            reason=class_reason,
+        )
         return ResolvedAnalyticsRequest(
             is_followup=True,
             is_chart_only_followup=True,
@@ -1266,6 +1557,8 @@ def resolve_conversational_request(
                 "sort_order": ctx.sort_order,
                 "limit_value": ctx.limit_value,
             },
+            classification="FOLLOW_UP",
+            debug_info=dbg,
         )
 
     # 5. Resolve Analytical Follow-Up Deltas against ConversationState
@@ -1297,6 +1590,15 @@ def resolve_conversational_request(
         )
         if event_col:
             msg += f" Would you like to analyze by `{event_col}` instead?"
+        dbg = _log_context_resolution_debug(
+            classification="FOLLOW_UP",
+            previous_intent=ctx.resolved_intent,
+            detected_intent="invalid_birth_date_trend",
+            preserved_fields=["metrics", "filters"],
+            modified_fields=["date_column"],
+            resolved_question=clean_q,
+            reason=f"{class_reason}; birth_date_trend_clarification",
+        )
         return ResolvedAnalyticsRequest(
             is_followup=True,
             resolved_question=clean_q,
@@ -1310,6 +1612,8 @@ def resolve_conversational_request(
                 "conversation_id": conversation_id,
                 "original_question": clean_q,
             },
+            classification="FOLLOW_UP",
+            debug_info=dbg,
         )
 
     # 5b. Temporal Grouping ("Show it month-wise", "by month", "yearly", "quarterly", "which month had highest")
@@ -1327,6 +1631,15 @@ def resolve_conversational_request(
                 if only_dob else
                 "I could not find a date/timestamp column in this dataset for time-based analysis."
             )
+            dbg = _log_context_resolution_debug(
+                classification="FOLLOW_UP",
+                previous_intent=ctx.resolved_intent,
+                detected_intent="missing_event_date",
+                preserved_fields=["metrics", "filters"],
+                modified_fields=["date_column"],
+                resolved_question=clean_q,
+                reason=f"{class_reason}; missing_event_date_clarification",
+            )
             return ResolvedAnalyticsRequest(
                 is_followup=True,
                 resolved_question=clean_q,
@@ -1340,6 +1653,8 @@ def resolve_conversational_request(
                     "conversation_id": conversation_id,
                     "original_question": clean_q,
                 },
+                classification="FOLLOW_UP",
+                debug_info=dbg,
             )
         date_col = event_date_col
 
@@ -1477,10 +1792,11 @@ def resolve_conversational_request(
             preserved_filters = []
             change_notes.append("Remove all active WHERE filters while preserving the previous metric, grouping, and sorting.")
 
-    # 5e. Filter Addition / Replacement ("Now filter only Bengaluru", "Only for Mumbai", "Instead for Chennai")
+    # 5e. Filter Addition / Replacement ("Now filter only Bengaluru", "Show only completed orders", "Instead for Chennai")
     else:
-        filt_match = re.search(
-            r"\b(?:now\s+filter(?:\s+only)?|filter(?:\s+only|\s+by|\s+for)?|only\s+(?:in|for|from)|instead\s+(?:for|in|only)|just\s+(?:for|in))\s+([a-zA-Z0-9_\s\-\[\]\.@]+?)(?:[?.!]|$)",
+        has_top_n_kw = _extract_top_n(q_lower)[0] is not None
+        filt_match = None if has_top_n_kw else re.search(
+            r"\b(?:now\s+filter(?:\s+only)?|filter(?:\s+only|\s+by|\s+for)?|(?:show|display|view|keep)\s+(?:only|just)|only\s+(?:in|for|from)|instead\s+(?:for|in|only)|just\s+(?:for|in))\s+([a-zA-Z0-9_\s\-\[\]\.@]+?)(?:[?.!]|$)",
             clean_q,
             re.IGNORECASE,
         )
@@ -1501,6 +1817,24 @@ def resolve_conversational_request(
                     policies=policies,
                     db_engine=db_engine,
                 )
+                if not target_col:
+                    # Retry without trailing generic entity noun (e.g. "completed orders" -> "completed")
+                    stripped_target = re.sub(
+                        r"\s+(?:orders|records|rows|items|entries|transactions|employees|customers|sales|products)$",
+                        "",
+                        raw_filter_target,
+                        flags=re.IGNORECASE,
+                    ).strip()
+                    if stripped_target and stripped_target != raw_filter_target:
+                        target_col = _find_matching_categorical_column_for_value(
+                            stripped_target,
+                            physical_table=active_table,
+                            schema_columns=schema_cols,
+                            policies=policies,
+                            db_engine=db_engine,
+                        )
+                        if target_col:
+                            target_val = stripped_target
 
             if target_col and target_val:
                 resolved_intent = "filter_update"
@@ -1590,6 +1924,56 @@ def resolve_conversational_request(
         change_instruction=change_instruction,
     )
 
+    preserved_field_names: List[str] = []
+    modified_field_names: List[str] = []
+    if preserved_metrics == list(ctx.metrics or []) and preserved_metrics:
+        preserved_field_names.append("metrics")
+    elif preserved_metrics != list(ctx.metrics or []):
+        modified_field_names.append("metrics")
+
+    if preserved_dims == list(ctx.dimensions or []):
+        if preserved_dims:
+            preserved_field_names.append("dimensions")
+    else:
+        modified_field_names.append("dimensions")
+
+    if preserved_filters == [dict(f) for f in (ctx.filters or [])]:
+        if preserved_filters:
+            preserved_field_names.append("filters")
+    else:
+        modified_field_names.append("filters")
+
+    if date_col == ctx.date_column:
+        if date_col:
+            preserved_field_names.append("date_column")
+    else:
+        modified_field_names.append("date_column")
+
+    if sort_order == ctx.sort_order:
+        if sort_order:
+            preserved_field_names.append("sort_order")
+    else:
+        modified_field_names.append("sort_order")
+
+    if limit_val == ctx.limit_value:
+        if limit_val is not None:
+            preserved_field_names.append("limit_value")
+    else:
+        modified_field_names.append("limit_value")
+
+    if requested_chart and requested_chart != ctx.visualization_type:
+        modified_field_names.append("visualization_type")
+
+    dbg = _log_context_resolution_debug(
+        classification="FOLLOW_UP",
+        previous_intent=ctx.resolved_intent,
+        detected_intent=resolved_intent,
+        preserved_fields=preserved_field_names,
+        modified_fields=modified_field_names,
+        resolved_question=resolved_question_str,
+        reason=class_reason,
+    )
+
     return ResolvedAnalyticsRequest(
         is_followup=True,
         resolved_question=resolved_question_str,
@@ -1607,6 +1991,8 @@ def resolve_conversational_request(
             "limit_value": limit_val,
             "context_tags": " ".join(parts),
         },
+        classification="FOLLOW_UP",
+        debug_info=dbg,
     )
 
 
