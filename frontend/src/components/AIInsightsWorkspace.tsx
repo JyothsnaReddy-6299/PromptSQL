@@ -60,7 +60,6 @@ export default function AIInsightsWorkspace({
 
   // Dynamic filter state (Issue 15.3)
   const [selectedFilters, setSelectedFilters] = useState<Record<string, any>>({});
-  const [searchQuestion, setSearchQuestion] = useState("");
 
   // Fetch insights with optional filters
   const fetchInsights = async (force: boolean = false, customFilters?: Record<string, any>) => {
@@ -101,14 +100,6 @@ export default function AIInsightsWorkspace({
     fetchInsights(false, {});
   };
 
-  const handleSearchSubmit = (e?: React.FormEvent) => {
-    if (e) e.preventDefault();
-    if (!searchQuestion.trim()) return;
-    if (onInvestigate) {
-      onInvestigate(searchQuestion.trim());
-    }
-  };
-
   const handleSaveToReports = async (insight: any) => {
     try {
       setSavingReportId(insight.id);
@@ -139,11 +130,6 @@ export default function AIInsightsWorkspace({
   const charts: any = data?.charts || {};
   const highlights: any[] = data?.highlights || [];
   const availableFilters: any[] = data?.available_filters || [];
-  const suggestedQuestions: string[] = data?.suggested_questions || [
-    "Which product generated the highest revenue?",
-    "Compare revenue across categories",
-    "Show monthly sales trends"
-  ];
   const domainLabel = data?.domain_label || "General Tabular Data";
   const insightsList: any[] = data?.insights || [];
   const keyDiscoveries: any[] = data?.key_discoveries || insightsList.slice(0, 6);
@@ -219,50 +205,75 @@ export default function AIInsightsWorkspace({
 
       {/* DYNAMIC FILTER TOOLBAR (Section 10) */}
       {availableFilters.length > 0 && (
-        <div className="bg-[#F8FAFC] border border-[#E2E8F0] rounded-xl p-3 flex items-center justify-between gap-3 flex-wrap">
-          <div className="flex items-center gap-2 flex-wrap text-xs">
-            <span className="text-[11px] font-bold text-[#64748B] uppercase tracking-wider flex items-center gap-1">
-              <Filter size={13} className="text-[#168C88]" />
-              <span>Filters:</span>
-            </span>
+        <div className="bg-white border border-[#E2E8F0] rounded-xl p-4 shadow-xs space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <span className="text-[11px] font-bold text-[#172B4D] uppercase tracking-wider flex items-center gap-1.5">
+                <Filter size={13} className="text-[#168C88]" />
+                <span>Filters</span>
+              </span>
+              {hasActiveFilters && (
+                <span className="text-[10px] font-semibold bg-[#168C88]/10 text-[#168C88] px-2 py-0.5 rounded-full border border-[#168C88]/20">
+                  {Object.keys(selectedFilters).length} active
+                </span>
+              )}
+            </div>
 
+            {hasActiveFilters && (
+              <button
+                onClick={handleClearFilters}
+                className="text-xs text-rose-600 hover:text-rose-800 font-semibold flex items-center gap-1 cursor-pointer transition"
+              >
+                <RotateCcw size={12} />
+                <span>Reset Filters</span>
+              </button>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-end gap-3">
             {availableFilters.map((filt: any) => {
               if (filt.column === "_date_range") {
                 return (
-                  <div key={filt.column} className="flex items-center gap-1.5 bg-white border border-[#E2E8F0] rounded-lg px-2.5 py-1 text-xs">
-                    <span className="text-[#64748B] text-[11px] font-medium">{filt.label}:</span>
-                    <input
-                      type="date"
-                      aria-label="Start date"
-                      min={filt.min_date}
-                      max={filt.max_date}
-                      value={selectedFilters._date_from || ""}
-                      onChange={(e) => handleFilterChange("_date_from", e.target.value)}
-                      className="bg-transparent text-[11px] font-semibold text-[#172B4D] focus:outline-hidden cursor-pointer"
-                    />
-                    <span className="text-slate-400">→</span>
-                    <input
-                      type="date"
-                      aria-label="End date"
-                      min={filt.min_date}
-                      max={filt.max_date}
-                      value={selectedFilters._date_to || ""}
-                      onChange={(e) => handleFilterChange("_date_to", e.target.value)}
-                      className="bg-transparent text-[11px] font-semibold text-[#172B4D] focus:outline-hidden cursor-pointer"
-                    />
+                  <div key={filt.column} className="flex-[1.5] min-w-[270px] space-y-1">
+                    <label className="block text-[11px] font-semibold text-[#64748B]">
+                      {filt.label}
+                    </label>
+                    <div className="h-9 flex items-center gap-2 bg-[#F8FAFC] border border-[#E2E8F0] hover:border-[#CBD5E1] rounded-lg px-2.5 transition">
+                      <input
+                        type="date"
+                        aria-label="Start date"
+                        min={filt.min_date}
+                        max={filt.max_date}
+                        value={selectedFilters._date_from || ""}
+                        onChange={(e) => handleFilterChange("_date_from", e.target.value)}
+                        className="flex-1 min-w-0 bg-transparent text-xs font-medium text-[#172B4D] focus:outline-hidden cursor-pointer"
+                      />
+                      <span className="text-slate-400 text-xs shrink-0">→</span>
+                      <input
+                        type="date"
+                        aria-label="End date"
+                        min={filt.min_date}
+                        max={filt.max_date}
+                        value={selectedFilters._date_to || ""}
+                        onChange={(e) => handleFilterChange("_date_to", e.target.value)}
+                        className="flex-1 min-w-0 bg-transparent text-xs font-medium text-[#172B4D] focus:outline-hidden cursor-pointer"
+                      />
+                    </div>
                   </div>
                 );
               }
 
               return (
-                <div key={filt.column} className="flex items-center gap-1 bg-white border border-[#E2E8F0] rounded-lg px-2 py-0.5">
-                  <span className="text-[#64748B] text-[11px] font-medium">{filt.label}:</span>
+                <div key={filt.column} className="flex-1 min-w-[170px] space-y-1">
+                  <label className="block text-[11px] font-semibold text-[#64748B]">
+                    {filt.label}
+                  </label>
                   <select
                     value={selectedFilters[filt.column] || "ALL"}
                     onChange={(e) => handleFilterChange(filt.column, e.target.value)}
-                    className="bg-transparent text-xs font-semibold text-[#172B4D] focus:outline-hidden cursor-pointer"
+                    className="h-9 w-full bg-[#F8FAFC] hover:bg-white border border-[#E2E8F0] hover:border-[#CBD5E1] rounded-lg px-2.5 text-xs font-medium text-[#172B4D] focus:outline-hidden focus:border-[#168C88] transition cursor-pointer"
                   >
-                    <option value="ALL">All {filt.label}</option>
+                    <option value="ALL">All</option>
                     {filt.options?.map((opt: string) => (
                       <option key={opt} value={opt}>
                         {opt}
@@ -273,16 +284,6 @@ export default function AIInsightsWorkspace({
               );
             })}
           </div>
-
-          {hasActiveFilters && (
-            <button
-              onClick={handleClearFilters}
-              className="text-xs text-rose-600 hover:text-rose-800 font-semibold flex items-center gap-1 cursor-pointer transition"
-            >
-              <RotateCcw size={12} />
-              <span>Reset Filters</span>
-            </button>
-          )}
         </div>
       )}
 
@@ -301,43 +302,6 @@ export default function AIInsightsWorkspace({
           </button>
         </div>
       )}
-
-      {/* SECTION B: ASK YOUR DATA (Natural Language Search) */}
-      <div className="bg-white border border-[#E2E8F0] rounded-xl p-4 shadow-xs space-y-2.5">
-        <form onSubmit={handleSearchSubmit} className="relative flex items-center">
-          <Search size={16} className="absolute left-3.5 text-[#64748B]" />
-          <input
-            type="text"
-            value={searchQuestion}
-            onChange={(e) => setSearchQuestion(e.target.value)}
-            placeholder="Ask anything about your data (e.g. Which product generated the highest revenue?)"
-            className="w-full pl-10 pr-24 py-2.5 bg-[#F8FAFC] border border-[#E2E8F0] rounded-xl text-xs sm:text-sm text-[#172B4D] placeholder-[#94A3B8] focus:bg-white focus:outline-hidden focus:border-[#168C88] transition shadow-inner"
-          />
-          <button
-            type="submit"
-            className="absolute right-2 bg-[#168C88] hover:bg-[#137774] text-white px-3.5 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer shadow-xs"
-          >
-            Ask AI
-          </button>
-        </form>
-
-        {suggestedQuestions && suggestedQuestions.length > 0 && (
-          <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 custom-scrollbar">
-            <span className="text-[10px] font-bold text-[#64748B] uppercase tracking-wider shrink-0">
-              Suggested:
-            </span>
-            {suggestedQuestions.map((q, idx) => (
-              <button
-                key={idx}
-                onClick={() => onInvestigate && onInvestigate(q)}
-                className="text-[11px] font-medium bg-[#F1F5F9] hover:bg-[#168C88]/10 hover:text-[#168C88] hover:border-[#168C88]/30 border border-transparent text-[#475569] px-2.5 py-1 rounded-full transition cursor-pointer whitespace-nowrap shrink-0"
-              >
-                ðŸ’¬ {q}
-              </button>
-            ))}
-          </div>
-        )}
-      </div>
 
       {/* SECTION C: KEY PERFORMANCE INDICATORS (Dynamic KPI Grid) */}
       <div className="space-y-2.5">
