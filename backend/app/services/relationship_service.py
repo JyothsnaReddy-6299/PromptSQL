@@ -111,6 +111,7 @@ class QueryContext:
     clarification_options: List[str] = field(default_factory=list)
     ambiguous_relationships: List[InferredRelationship] = field(default_factory=list)
     clarification_context_data: Optional[Dict[str, Any]] = None
+    conversational_context_prompt: Optional[str] = None
 
 
 # -----------------------------------------------------------------------------

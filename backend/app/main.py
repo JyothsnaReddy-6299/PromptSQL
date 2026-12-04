@@ -18,6 +18,7 @@ from app.models.user import User
 from app.models.pending_modification import PendingModification
 from app.models.user_active_dataset import UserActiveDataset
 from app.models.privacy import PrivacyColumnPolicy, PrivacyAuditLog
+from app.models.conversation_context import ConversationContext
 
 from app.routes.upload import router as upload_router
 from app.routes.ask import router as ask_router

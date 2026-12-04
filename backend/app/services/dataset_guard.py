@@ -34,6 +34,9 @@ PROTECTED_SYSTEM_TABLES: Set[str] = frozenset({
     "dataset_relationships",
     "alembic_version",
     "pending_modifications",
+    "conversation_contexts",
+    "privacy_column_policies",
+    "privacy_audit_logs",
 })
 
 # System schema prefixes (MySQL / MariaDB internal schemas)

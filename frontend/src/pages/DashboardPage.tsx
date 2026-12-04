@@ -33,8 +33,10 @@ export default function DashboardPage() {
   const [modalView, setModalView] = useState<"options" | "create">("options");
 
   // Lifted Chat Assistant states to preserve conversation across sidebar section switches
+  const createConversationId = () => `conv_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
   const [chatMessages, setChatMessages] = useState<any[]>([]);
   const [chatQuestion, setChatQuestion] = useState("");
+  const [conversationId, setConversationId] = useState<string>(createConversationId);
 
   const datasetMeta = JSON.parse(sessionStorage.getItem("dataset") || "{}");
 
@@ -124,10 +126,11 @@ export default function DashboardPage() {
     return () => clearTimeout(timer);
   }, [fileName, refreshTrigger, searchTerm, sortCol, sortDir, navigate]);
 
-  // Clean chat log only when active dataset switches
+  // Clean chat log and conversation context ID when active dataset switches
   useEffect(() => {
     setChatMessages([]);
     setChatQuestion("");
+    setConversationId(createConversationId());
   }, [fileName]);
 
   useEffect(() => {
@@ -323,6 +326,8 @@ export default function DashboardPage() {
                 setMessages={setChatMessages}
                 question={chatQuestion}
                 setQuestion={setChatQuestion}
+                conversationId={conversationId}
+                onResetConversation={() => setConversationId(createConversationId())}
               />
             </div>
           </>

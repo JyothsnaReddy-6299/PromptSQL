@@ -34,7 +34,8 @@ import {
   executeModification,
   cancelModification,
   askQuestion,
-  undoHistoryItem
+  undoHistoryItem,
+  clearConversationContext
 } from "../services/api";
 
 interface Message {
@@ -45,7 +46,7 @@ interface Message {
   records?: Record<string, any>[];
   error?: string;
   activeTab?: "table" | "chart";
-  chartType?: "bar" | "line";
+  chartType?: "bar" | "line" | "pie";
   reportSaved?: boolean;
 
   // Modification confirmation workflow properties
@@ -84,6 +85,8 @@ interface ChatBoxProps {
   setMessages: React.Dispatch<React.SetStateAction<Message[]>>;
   question: string;
   setQuestion: (q: string) => void;
+  conversationId?: string;
+  onResetConversation?: () => void;
 }
 
 // Safely format basic markdown elements (**bold**, `code`, - bullet lists) into HTML
@@ -118,9 +121,11 @@ function formatMessageText(text: string): string {
   return formattedLines.join("<br/>");
 }
 
-export default function ChatBox({ messages, setMessages, question, setQuestion }: ChatBoxProps) {
+export default function ChatBox({ messages, setMessages, question, setQuestion, conversationId, onResetConversation }: ChatBoxProps) {
   const [loading, setLoading] = useState(false);
   const [copiedSql, setCopiedSql] = useState<string | null>(null);
+  const fallbackConvIdRef = useRef<string>(`conv_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`);
+  const activeConversationId = conversationId || fallbackConvIdRef.current;
 
   // History states
   const [showHistory, setShowHistory] = useState(false);
@@ -263,7 +268,14 @@ export default function ChatBox({ messages, setMessages, question, setQuestion }
       }
 
       // 2. If it is standard SELECT, proceed through the read-only ask router
-      const data = await askQuestion(currentQuestion, overrideText ? currentQuestion : undefined, clarificationCtx);
+      const lastAiMsg = [...messages].reverse().find((m) => m.sender === "ai" && m.chartType);
+      const data = await askQuestion(
+        currentQuestion,
+        overrideText ? currentQuestion : undefined,
+        clarificationCtx,
+        activeConversationId,
+        lastAiMsg?.chartType
+      );
 
       if (!data.success) {
         setMessages((prev) => [
@@ -277,6 +289,13 @@ export default function ChatBox({ messages, setMessages, question, setQuestion }
         return;
       }
 
+      const viz = data.visualization;
+      const resolvedTab: "table" | "chart" = viz?.recommended_tab === "chart" ? "chart" : "table";
+      const resolvedChartType: "bar" | "line" | "pie" =
+        viz?.chart_type === "line" || viz?.chart_type === "pie" || viz?.chart_type === "bar"
+          ? viz.chart_type
+          : "bar";
+
       setMessages((prev) => [
         ...prev,
         {
@@ -285,8 +304,8 @@ export default function ChatBox({ messages, setMessages, question, setQuestion }
           question: currentQuestion,
           sql: data.generated_sql || "",
           records: data.result || [],
-          activeTab: "table",
-          chartType: "bar",
+          activeTab: resolvedTab,
+          chartType: resolvedChartType,
           needs_clarification: data.needs_clarification,
           clarification_options: data.clarification_options,
           clarification_context: data.clarification_context
@@ -521,7 +540,15 @@ export default function ChatBox({ messages, setMessages, question, setQuestion }
         <div className="flex items-center gap-2">
           {displayMessages.length > 0 && (
             <button
-              onClick={() => setMessages([])}
+              onClick={() => {
+                clearConversationContext(activeConversationId);
+                setMessages([]);
+                if (onResetConversation) {
+                  onResetConversation();
+                } else {
+                  fallbackConvIdRef.current = `conv_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
+                }
+              }}
               className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#E2E8F0] text-xs font-medium text-[#64748B] hover:text-[#172B4D] hover:bg-[#F8FAFC] cursor-pointer transition"
               title="Start a new analysis session"
             >
@@ -1183,8 +1210,8 @@ function InnerChart({
   onChangeType
 }: { 
   records: Record<string, any>[];
-  type: "bar" | "line";
-  onChangeType: (type: "bar" | "line") => void;
+  type: "bar" | "line" | "pie";
+  onChangeType: (type: "bar" | "line" | "pie") => void;
 }) {
   const keys = Object.keys(records[0] || {});
   
@@ -1263,7 +1290,7 @@ function InnerChart({
 
       <div className="bg-[#F8FAFC] border border-[#E2E8F0] rounded-xl p-3 flex justify-center">
         <svg width="100%" height={height} viewBox={`0 0 ${width} ${height}`} className="max-w-[440px]">
-          {[0, 0.25, 0.5, 0.75, 1].map((ratio, gridIdx) => {
+          {type !== "pie" && [0, 0.25, 0.5, 0.75, 1].map((ratio, gridIdx) => {
             const y = paddingTop + graphHeight - ratio * graphHeight;
             const gridVal = minValue + ratio * range;
             return (
@@ -1377,6 +1404,46 @@ function InnerChart({
               ))}
             </g>
           )}
+
+          {type === "pie" && (() => {
+            const total = values.reduce((acc, v) => acc + Math.max(0, v), 0) || 1;
+            const palette = ["#168C88", "#2B6CB0", "#D97706", "#7C3AED", "#DB2777", "#059669", "#475569", "#0EA5E9"];
+            const cx = 155;
+            const cy = 90;
+            const r = 68;
+            let currentAngle = -Math.PI / 2;
+
+            return (
+              <g>
+                {points.map((pt, pIdx) => {
+                  const val = Math.max(0, pt.value);
+                  const sliceAngle = (val / total) * 2 * Math.PI;
+                  const startX = cx + r * Math.cos(currentAngle);
+                  const startY = cy + r * Math.sin(currentAngle);
+                  const endAngle = currentAngle + sliceAngle;
+                  const endX = cx + r * Math.cos(endAngle);
+                  const endY = cy + r * Math.sin(endAngle);
+                  const largeArc = sliceAngle > Math.PI ? 1 : 0;
+                  const d = sliceAngle >= 2 * Math.PI - 0.001
+                    ? `M ${cx} ${cy - r} A ${r} ${r} 0 1 1 ${cx - 0.01} ${cy - r} Z`
+                    : `M ${cx} ${cy} L ${startX} ${startY} A ${r} ${r} 0 ${largeArc} 1 ${endX} ${endY} Z`;
+                  currentAngle = endAngle;
+                  const color = palette[pIdx % palette.length];
+                  return (
+                    <g key={pIdx}>
+                      <path d={d} fill={color} stroke="#FFFFFF" strokeWidth="1.5">
+                        <title>{`${pt.label}: ${pt.value.toLocaleString()} (${((val / total) * 100).toFixed(1)}%)`}</title>
+                      </path>
+                      <rect x={265} y={18 + pIdx * 18} width={10} height={10} rx={2} fill={color} />
+                      <text x={282} y={27 + pIdx * 18} fill="#172B4D" fontSize="9" fontWeight="500">
+                        {`${pt.label.length > 16 ? pt.label.slice(0, 15) + ".." : pt.label} (${((val / total) * 100).toFixed(1)}%)`}
+                      </text>
+                    </g>
+                  );
+                })}
+              </g>
+            );
+          })()}
         </svg>
       </div>
     </div>

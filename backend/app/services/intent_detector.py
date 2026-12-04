@@ -1,5 +1,25 @@
 import os
+import re
 from app.services.llm_service import call_llm
+
+
+def _is_analytical_followup_or_chart_request(question: str) -> bool:
+    """
+    Identifies read-only analytical follow-ups (chart switches, filter changes, sorting,
+    group-by adjustments) so they are never misclassified as DDL/DML database mutations.
+    """
+    q = (question or "").lower().strip()
+    if re.search(r"\b(chart|graph|plot|visual|bar\s+chart|line\s+graph|pie\s+chart)\b", q):
+        return True
+    if re.search(r"\b(remove|clear|reset|drop|change|update|modify)\b.*\bfilter(s)?\b", q):
+        return True
+    if re.search(r"^(sort|order|rank|group|filter|show|compare|which)\b", q) and not re.search(
+        r"\b(table|column|record|row|database|schema)\b.*\b(drop|delete|truncate|alter|update|insert)\b", q
+    ):
+        # Allow true DML like "update salary...", "delete row where..." to still be detected as DML
+        if re.search(r"^(sort|order|group|filter|show|compare)\b", q):
+            return True
+    return False
 
 
 def detect_intent(question: str) -> str:
@@ -7,6 +27,9 @@ def detect_intent(question: str) -> str:
     Classifies a natural language query into one of:
     SELECT, INSERT, UPDATE, DELETE, MERGE, CREATE, ALTER, DROP, RENAME, TRUNCATE.
     """
+    if _is_analytical_followup_or_chart_request(question):
+        return "SELECT"
+
     prompt = f"""
     You are an expert SQL intent classifier.
     Classify the following natural language request into EXACTLY ONE of the following SQL intents:

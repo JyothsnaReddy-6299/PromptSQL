@@ -29,6 +29,7 @@ def regenerate_sql(
         schemas_prompt = context.schemas_prompt
         relationships_prompt = context.relationships_prompt
         friendly_name = context.active_table_friendly or (table_name.split("_usr_")[0] if "_usr_" in table_name else table_name)
+        conversational_ctx_block = getattr(context, "conversational_context_prompt", None) or ""
     else:
         # Fallback for standalone/legacy single-table regeneration
         from app.database.connection import engine
@@ -38,6 +39,11 @@ def regenerate_sql(
         friendly_name = table_name.split("_usr_")[0] if "_usr_" in table_name else table_name
         schemas_prompt = f"Table: `{friendly_name}`\nColumns:\n{tbl_schema}\n"
         relationships_prompt = "None (Single-table query)"
+        conversational_ctx_block = ""
+
+    conv_section = ""
+    if conversational_ctx_block:
+        conv_section = f"\nConversational Analytical Context:\n{conversational_ctx_block}\n"
 
     prompt = f"""
 The previous SQL query is invalid.
@@ -57,7 +63,7 @@ DISCOVERED RELATIONSHIPS & JOIN CONDITIONS
 =========================
 
 {relationships_prompt}
-
+{conv_section}
 User Question:
 
 {question}

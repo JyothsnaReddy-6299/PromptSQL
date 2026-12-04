@@ -75,7 +75,9 @@ export async function getHealth() {
 export async function askQuestion(
   question: string,
   clarificationSelection?: string,
-  clarificationContext?: Record<string, any>
+  clarificationContext?: Record<string, any>,
+  conversationId?: string,
+  activeChartType?: string
 ) {
   const response = await fetch(`${API_URL}/ask`, {
     method: "POST",
@@ -86,9 +88,23 @@ export async function askQuestion(
       question,
       clarification_selection: clarificationSelection,
       clarification_context: clarificationContext,
+      conversation_id: conversationId,
+      active_chart_type: activeChartType,
     }),
   });
   return response.json();
+}
+
+export async function clearConversationContext(conversationId: string) {
+  if (!conversationId) return { success: true };
+  try {
+    const response = await fetch(`${API_URL}/ask/context/${encodeURIComponent(conversationId)}`, {
+      method: "DELETE",
+    });
+    return response.json();
+  } catch {
+    return { success: false };
+  }
 }
 
 export async function getPreview(search?: string, sortCol?: string, sortDir?: string, page: number = 1, limit: number = 100) {

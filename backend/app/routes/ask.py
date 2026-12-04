@@ -1,6 +1,6 @@
 from fastapi import APIRouter, Header, Depends, HTTPException, status
 from pydantic import BaseModel
-from typing import Optional
+from typing import Optional, Dict, Any, Tuple
 import re
 
 from app.services.dataset_guard import (
@@ -25,6 +25,17 @@ from app.services.privacy_redactor import (
     resolve_query_parameters_ast
 )
 from app.services.privacy_service import get_dataset_column_policies
+from app.services.conversation_context_service import (
+    get_conversation_context,
+    save_conversation_context,
+    clear_conversation_context,
+    resolve_conversational_request,
+    validate_and_build_visualization_plan,
+    get_table_column_details,
+    build_previous_result_comparison,
+    save_session_bound_parameters,
+    get_session_bound_parameters,
+)
 from app.core.config import get_settings
 from app.utils.error_sanitizer import sanitize_error_message, get_safe_exception_message
 
@@ -33,11 +44,83 @@ router = APIRouter()
 
 class AskRequest(BaseModel):
     question: str
+    conversation_id: Optional[str] = None
     clarification_selection: Optional[str] = None
     clarification_context: Optional[dict] = None
+    active_chart_type: Optional[str] = None
 
 
 MAX_RETRIES = 2
+
+
+def _bind_all_params(sql_query: str, param_store: Dict[str, Any]) -> Tuple[str, Dict[str, Any]]:
+    if not param_store:
+        return sql_query, {}
+    bound_sql, exec_params = bind_query_parameters_ast(sql_query, param_store)
+    for token, real_val in param_store.items():
+        pname = token.strip("[]").lower()
+        if f":{pname}" in bound_sql and pname not in exec_params:
+            exec_params[pname] = real_val
+    return bound_sql, exec_params
+
+
+@router.get("/ask/context/{conversation_id}")
+def get_conversation_analytics_context(
+    conversation_id: str,
+    user_id: str = Depends(get_current_user_id)
+):
+    """
+    Returns sanitized analytical conversation context scoped to the authenticated user.
+    Never exposes raw dataset records or sensitive values.
+    """
+    ctx = get_conversation_context(user_id=user_id, conversation_id=conversation_id)
+    if not ctx:
+        return {"success": True, "exists": False, "context": None}
+
+    return {
+        "success": True,
+        "exists": True,
+        "context": {
+            "conversation_id": ctx.conversation_id,
+            "table_name": ctx.table_name,
+            "friendly_name": ctx.friendly_name,
+            "previous_question": ctx.previous_question,
+            "resolved_intent": ctx.resolved_intent,
+            "metrics": ctx.metrics,
+            "aggregations": ctx.aggregations,
+            "dimensions": ctx.dimensions,
+            "filters": ctx.filters,
+            "date_column": ctx.date_column,
+            "sort_order": ctx.sort_order,
+            "limit_value": ctx.limit_value,
+            "previous_sql": ctx.previous_sql,
+            "result_metadata": ctx.result_metadata,
+            "visualization_type": ctx.visualization_type,
+            "turn_count": ctx.turn_count,
+        },
+    }
+
+
+@router.delete("/ask/context/{conversation_id}")
+def delete_conversation_analytics_context(
+    conversation_id: str,
+    user_id: str = Depends(get_current_user_id)
+):
+    """
+    Clears stored analytical conversation state for the authenticated user and conversation_id.
+    """
+    cleared = clear_conversation_context(user_id=user_id, conversation_id=conversation_id)
+    return {"success": True, "cleared": cleared, "conversation_id": conversation_id}
+
+
+@router.post("/ask/context/reset")
+def reset_conversation_analytics_context(
+    conversation_id: Optional[str] = None,
+    user_id: str = Depends(get_current_user_id)
+):
+    """Clears conversation context for the authenticated user."""
+    cleared = clear_conversation_context(user_id=user_id, conversation_id=conversation_id)
+    return {"success": True, "cleared": cleared}
 
 
 @router.post("/ask")
@@ -51,6 +134,7 @@ def ask_question(
     # -----------------------------------------
     table_name = resolve_and_authorize_dataset(user_id=user_id, requested_table_name=x_table_name)
     all_user_tables = get_user_datasets(user_id)
+    conversation_id = (payload.conversation_id or "").strip() or None
 
     # -----------------------------------------
     # Resolve clarification follow-up if pending for this user and dataset
@@ -66,28 +150,105 @@ def ask_question(
     pending = payload.clarification_context or get_pending_clarification(user_id=user_id, table_name=table_name)
     if pending:
         clarification_input = payload.clarification_selection or payload.question
-        combined_question = resolve_clarification_followup(pending, clarification_input)
-        if combined_question:
-            effective_question = combined_question
+        if pending.get("type") in (
+            "conversational_ambiguity",
+            "missing_prior_context",
+            "invalid_birth_date_trend",
+            "missing_event_date",
+        ):
+            effective_question = clarification_input
             clear_pending_clarification(user_id=user_id, table_name=table_name)
         else:
-            clear_pending_clarification(user_id=user_id, table_name=table_name)
+            combined_question = resolve_clarification_followup(pending, clarification_input)
+            if combined_question:
+                effective_question = combined_question
+                clear_pending_clarification(user_id=user_id, table_name=table_name)
+            else:
+                clear_pending_clarification(user_id=user_id, table_name=table_name)
 
     # -----------------------------------------
     # Privacy Guardian: Protect Sensitive Literals
     # -----------------------------------------
     # Extract sensitive values (emails, phones, PAN, Aadhaar) into server-side parameter store
     sanitized_question, param_store = extract_sensitive_query_parameters(effective_question)
+    if conversation_id:
+        if param_store:
+            save_session_bound_parameters(user_id, conversation_id, table_name, param_store)
+        session_params = get_session_bound_parameters(user_id, conversation_id, table_name)
+        if session_params:
+            merged_param_store = dict(session_params)
+            merged_param_store.update(param_store)
+            param_store = merged_param_store
+
+    # -----------------------------------------
+    # Context-Aware Conversational Resolution (Issue 19)
+    # -----------------------------------------
+    conv_resolved = resolve_conversational_request(
+        user_id=user_id,
+        conversation_id=conversation_id,
+        sanitized_question=sanitized_question,
+        active_table=table_name,
+        active_chart_type=payload.active_chart_type,
+    )
+
+    if conv_resolved.needs_clarification:
+        save_pending_clarification(
+            user_id=user_id,
+            table_name=table_name,
+            context_data=conv_resolved.clarification_context,
+        )
+        return {
+            "success": True,
+            "needs_clarification": True,
+            "clarification_prompt": conv_resolved.clarification_prompt,
+            "clarification_options": conv_resolved.clarification_options,
+            "clarification_context": conv_resolved.clarification_context,
+            "summary": conv_resolved.clarification_prompt,
+            "generated_sql": None,
+            "count": 0,
+            "result": [],
+            "is_truncated": False,
+            "conversation_id": conversation_id,
+            "is_followup": True,
+        }
+
+    # Handle deterministic comparison with previous turn's aggregate result if requested
+    if conv_resolved.resolved_intent == "compare_previous_result" and conversation_id:
+        prev_cmp = build_previous_result_comparison(
+            user_id=user_id,
+            conversation_id=conversation_id,
+            active_table=table_name,
+        )
+        if prev_cmp:
+            return {
+                "success": True,
+                "summary": prev_cmp["summary"],
+                "generated_sql": prev_cmp["previous_sql"],
+                "count": len(prev_cmp["records"]),
+                "result": prev_cmp["records"],
+                "is_truncated": False,
+                "needs_clarification": False,
+                "conversation_id": conversation_id,
+                "is_followup": True,
+                "resolved_question": conv_resolved.resolved_question,
+                "visualization": {
+                    "chart_type": "bar",
+                    "recommended_tab": "table",
+                    "is_suitable": True,
+                },
+            }
 
     # Dynamic Schema Discovery, Relationship Inference & Query Context Resolution
     from app.services.relationship_service import resolve_query_context
     query_context = resolve_query_context(
-        question=sanitized_question,
+        question=conv_resolved.resolved_question,
         user_id=user_id,
         active_table=table_name
     )
+    if conv_resolved.context_summary_for_prompt:
+        query_context.conversational_context_prompt = conv_resolved.context_summary_for_prompt
 
-    # If ambiguity requires clarification, do not execute an arbitrary query
+    # If ambiguity requires relationship clarification, do not execute an arbitrary query
     if query_context.needs_clarification:
         save_pending_clarification(
             user_id=user_id,
@@ -106,6 +267,7 @@ def ask_question(
             "result": [],
             "is_truncated": False,
             "ambiguity_warning": query_context.ambiguity_warning,
+            "conversation_id": conversation_id,
         }
 
     user_tables = list(query_context.physical_tables)
@@ -116,23 +278,31 @@ def ask_question(
     print("Current Table :", table_name)
     print("User Tables   :", user_tables)
     print("Question      :", sanitized_question)
+    print("Follow-Up     :", conv_resolved.is_followup)
     print("Multi-Table   :", query_context.is_multi_table)
 
+    schema_cols = get_table_column_details(table_name)
+
     try:
+        exec_params: Dict[str, Any] = {}
+
         # -----------------------------------------
-        # Generate SQL
+        # Generate or Reuse SQL (Always Validated!)
         # -----------------------------------------
-        sql_query = generate_sql(
-            sanitized_question,
-            table_name,
-            user_id,
-            context=query_context
-        )
+        if conv_resolved.is_chart_only_followup and conv_resolved.reusable_sql:
+            # Never execute SQL from memory directly — still passes through AST translation,
+            # AST read-only validation, and tenant table verification below!
+            sql_query = conv_resolved.reusable_sql
+        else:
+            sql_query = generate_sql(
+                conv_resolved.resolved_question,
+                table_name,
+                user_id,
+                context=query_context
+            )
 
         # True driver-level parameter binding: map sensitive tokens to placeholders (:param_name)
-        exec_params: Dict[str, Any] = {}
-        if param_store:
-            sql_query, exec_params = bind_query_parameters_ast(sql_query, param_store)
+        sql_query, exec_params = _bind_all_params(sql_query, param_store)
 
         print("\nGenerated SQL")
         print(sql_query)
@@ -163,15 +333,14 @@ def ask_question(
                     sanitized_message = sanitized_message.replace(t, friendly_tbl)
 
                 sql_query = regenerate_sql(
-                    sanitized_question,
+                    conv_resolved.resolved_question,
                     table_name,
                     sql_query,
                     sanitized_message,
                     user_id,
                     context=query_context
                 )
-                if param_store:
-                    sql_query, exec_params = bind_query_parameters_ast(sql_query, param_store)
+                sql_query, exec_params = _bind_all_params(sql_query, param_store)
                 print("\nRegenerated SQL:")
                 print(sql_query)
                 continue
@@ -197,15 +366,14 @@ def ask_question(
                 sanitized_message = sanitized_message.replace(t, friendly_tbl)
 
             sql_query = regenerate_sql(
-                sanitized_question,
+                conv_resolved.resolved_question,
                 table_name,
                 sql_query,
                 sanitized_message,
                 user_id,
                 context=query_context
             )
-            if param_store:
-                sql_query, exec_params = bind_query_parameters_ast(sql_query, param_store)
+            sql_query, exec_params = _bind_all_params(sql_query, param_store)
 
             print("\nRegenerated SQL")
             print(sql_query)
@@ -240,6 +408,18 @@ def ask_question(
         # Note: Do not print raw record rows to stdout to prevent log leakage (Issue 16.1)
 
         # -----------------------------------------
+        # Context-Aware Visualization Validation (Issue 19 Section 5)
+        # -----------------------------------------
+        preserved_dims = conv_resolved.preserved_fields.get("dimensions") if conv_resolved.is_followup else None
+        viz_plan = validate_and_build_visualization_plan(
+            sql=sql_query,
+            records=records,
+            requested_chart_type=conv_resolved.requested_chart_type,
+            dimensions=preserved_dims,
+            schema_columns=schema_cols,
+        )
+
+        # -----------------------------------------
         # Decide summary type
         # -----------------------------------------
         result_type = interpret_result(
@@ -252,10 +432,22 @@ def ask_question(
         # -----------------------------------------
         # Generate Summary
         # -----------------------------------------
-        # Enforce Privacy Guardian: Redact records across AI boundary
         dataset_policies = get_dataset_column_policies(user_id=user_id, table_name=table_name)
 
-        if result_type in ["AGGREGATE", "GROUP_AGGREGATE"]:
+        if conv_resolved.is_chart_only_followup:
+            if not viz_plan.get("is_suitable", True):
+                summary = (
+                    f"{viz_plan.get('unsuitable_reason', 'The requested chart type is not suitable for these results.')} "
+                    f"{viz_plan.get('suggested_alternative', '')}"
+                ).strip()
+            else:
+                ctype = viz_plan.get("chart_type", "chart")
+                summary = (
+                    f"Updated visualization to **{ctype}** view"
+                    + (f" ({viz_plan.get('y_key')} by {viz_plan.get('x_key')})" if viz_plan.get("x_key") and viz_plan.get("y_key") else "")
+                    + (" sorted chronologically." if viz_plan.get("chronological") else ".")
+                )
+        elif result_type in ["AGGREGATE", "GROUP_AGGREGATE"]:
             print("Using Aggregate Summary")
             summary = generate_aggregate_summary(
                 sanitized_question,
@@ -263,6 +455,8 @@ def ask_question(
                 records,
                 is_truncated=is_truncated
             )
+            if conv_resolved.requested_chart_type and not viz_plan.get("is_suitable", True):
+                summary += f"\n\nNote: {viz_plan.get('unsuitable_reason')} {viz_plan.get('suggested_alternative', '')}"
         else:
             print("Using LLM Summary")
             summary = generate_summary(
@@ -272,9 +466,28 @@ def ask_question(
                 policies=dataset_policies,
                 sql=sql_query
             )
+            if conv_resolved.requested_chart_type and not viz_plan.get("is_suitable", True):
+                summary += f"\n\nNote: {viz_plan.get('unsuitable_reason')} {viz_plan.get('suggested_alternative', '')}"
 
         print("\nSummary")
         print(summary)
+
+        # -----------------------------------------
+        # Persist Structured Conversation Context (Issue 19)
+        # -----------------------------------------
+        if conversation_id:
+            save_conversation_context(
+                user_id=user_id,
+                conversation_id=conversation_id,
+                table_name=table_name,
+                sanitized_question=sanitized_question,
+                generated_sql=sql_query,
+                records=records,
+                result_type=result_type,
+                resolved_intent=conv_resolved.resolved_intent,
+                visualization_type=viz_plan.get("chart_type"),
+                schema_columns=schema_cols,
+            )
 
         # -----------------------------------------
         # Save to Query History (Bounded payload, Sanitized Query)
@@ -326,6 +539,10 @@ def ask_question(
             "result_size_bytes": result_size_bytes,
             "ambiguity_warning": query_context.ambiguity_warning,
             "needs_clarification": False,
+            "conversation_id": conversation_id,
+            "is_followup": conv_resolved.is_followup,
+            "resolved_question": conv_resolved.resolved_question if conv_resolved.is_followup else None,
+            "visualization": viz_plan,
         }
 
     except HTTPException:

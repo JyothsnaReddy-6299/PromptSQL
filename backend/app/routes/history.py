@@ -202,4 +202,9 @@ def clear_history(
 ):
     db.query(QueryHistory).filter(QueryHistory.user_id == user_id).delete()
     db.commit()
+    try:
+        from app.services.conversation_context_service import clear_conversation_context
+        clear_conversation_context(user_id=user_id)
+    except Exception:
+        pass
     return {"success": True, "message": "Cleared all history"}
