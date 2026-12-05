@@ -19,7 +19,8 @@ import {
   Play,
   Sparkles,
   BarChart3,
-  RotateCcw
+  RotateCcw,
+  TrendingUp
 } from "lucide-react";
 
 import { 
@@ -38,6 +39,35 @@ import {
   clearConversationContext
 } from "../services/api";
 
+interface KpiItem {
+  key: string;
+  label: string;
+  value: any;
+  formatted_value: string;
+  subtitle?: string;
+}
+
+interface VisualizationPlan {
+  result_shape?: "empty" | "scalar_kpi" | "multi_kpi" | "categorical_grouped" | "time_series" | "top_n" | "tabular";
+  presentation_mode?: "kpi" | "chart" | "table";
+  recommended_tab?: "kpi" | "chart" | "table";
+  chart_type?: "kpi" | "bar" | "horizontal_bar" | "line" | "pie" | "table";
+  is_suitable?: boolean;
+  unsuitable_reason?: string | null;
+  suggested_alternative?: string | null;
+  x_key?: string | null;
+  y_key?: string | null;
+  label_key?: string | null;
+  value_key?: string | null;
+  x_label?: string | null;
+  y_label?: string | null;
+  title?: string | null;
+  chronological?: boolean;
+  sort_direction?: "asc" | "desc" | null;
+  max_display_items?: number | null;
+  kpis?: KpiItem[];
+}
+
 interface Message {
   sender: "user" | "ai";
   text: string;
@@ -45,8 +75,9 @@ interface Message {
   sql?: string;
   records?: Record<string, any>[];
   error?: string;
-  activeTab?: "table" | "chart";
-  chartType?: "bar" | "line" | "pie";
+  activeTab?: "kpi" | "table" | "chart";
+  chartType?: "bar" | "horizontal_bar" | "line" | "pie";
+  visualization?: VisualizationPlan;
   reportSaved?: boolean;
 
   // Modification confirmation workflow properties
@@ -289,10 +320,18 @@ export default function ChatBox({ messages, setMessages, question, setQuestion, 
         return;
       }
 
-      const viz = data.visualization;
-      const resolvedTab: "table" | "chart" = viz?.recommended_tab === "chart" ? "chart" : "table";
-      const resolvedChartType: "bar" | "line" | "pie" =
-        viz?.chart_type === "line" || viz?.chart_type === "pie" || viz?.chart_type === "bar"
+      const viz: VisualizationPlan | undefined = data.visualization;
+      const hasKpis = Boolean(viz?.kpis && viz.kpis.length > 0);
+      const isKpiMode = viz?.presentation_mode === "kpi" || viz?.recommended_tab === "kpi" || (hasKpis && !viz?.is_suitable);
+      const isChartSuitable = Boolean(viz?.is_suitable && viz?.chart_type !== "table" && viz?.chart_type !== "kpi" && (data.result?.length || 0) >= 2);
+      const resolvedTab: "kpi" | "table" | "chart" = isKpiMode
+        ? "kpi"
+        : (viz?.recommended_tab === "chart" && isChartSuitable ? "chart" : "table");
+      const resolvedChartType: "bar" | "horizontal_bar" | "line" | "pie" =
+        viz?.chart_type === "line" ||
+        viz?.chart_type === "pie" ||
+        viz?.chart_type === "bar" ||
+        viz?.chart_type === "horizontal_bar"
           ? viz.chart_type
           : "bar";
 
@@ -306,6 +345,7 @@ export default function ChatBox({ messages, setMessages, question, setQuestion, 
           records: data.result || [],
           activeTab: resolvedTab,
           chartType: resolvedChartType,
+          visualization: viz,
           needs_clarification: data.needs_clarification,
           clarification_options: data.clarification_options,
           clarification_context: data.clarification_context
@@ -435,6 +475,20 @@ export default function ChatBox({ messages, setMessages, question, setQuestion, 
     } catch (e) {
       console.error("Records parse failed:", e);
     }
+    const fallbackViz = inferFallbackVisualization(records, item.generated_sql || "");
+    const activeTab: "kpi" | "table" | "chart" =
+      fallbackViz.presentation_mode === "kpi"
+        ? "kpi"
+        : fallbackViz.recommended_tab === "chart" && fallbackViz.is_suitable
+        ? "chart"
+        : "table";
+    const chartType: "bar" | "horizontal_bar" | "line" | "pie" =
+      fallbackViz.chart_type === "line" ||
+      fallbackViz.chart_type === "pie" ||
+      fallbackViz.chart_type === "horizontal_bar" ||
+      fallbackViz.chart_type === "bar"
+        ? fallbackViz.chart_type
+        : "bar";
 
     setMessages((prev) => [
       ...prev,
@@ -448,8 +502,9 @@ export default function ChatBox({ messages, setMessages, question, setQuestion, 
         question: item.question,
         sql: item.generated_sql,
         records: records,
-        activeTab: "table",
-        chartType: "bar"
+        activeTab,
+        chartType,
+        visualization: fallbackViz
       }
     ]);
   };
@@ -814,42 +869,75 @@ export default function ChatBox({ messages, setMessages, question, setQuestion, 
                           {/* Action Toolbar */}
                           <div className="bg-[#F8FAFC] border-b border-[#E2E8F0] px-3 py-2 flex items-center justify-between flex-wrap gap-2">
                             <div className="flex items-center gap-1">
-                              {msg.records && msg.records.length > 0 && (
-                                <>
-                                  <button
-                                    onClick={() => {
-                                      const updated = [...messages];
-                                      updated[idx].activeTab = "table";
-                                      setMessages(updated);
-                                    }}
-                                    className={`flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-medium transition cursor-pointer ${
-                                      msg.activeTab === "table"
-                                        ? "bg-white text-[#172B4D] border border-[#E2E8F0] shadow-xs"
-                                        : "text-[#64748B] hover:text-[#172B4D]"
-                                    }`}
-                                  >
-                                    <Table size={12} className={msg.activeTab === "table" ? "text-[#168C88]" : "text-[#64748B]"} />
-                                    <span>Table View</span>
-                                  </button>
+                              {msg.records && msg.records.length > 0 && (() => {
+                                const viz = msg.visualization;
+                                const hasKpis = Boolean(
+                                  (viz?.kpis && viz.kpis.length > 0) ||
+                                  viz?.presentation_mode === "kpi"
+                                );
+                                const isChartSuitable = Boolean(
+                                  viz
+                                    ? (viz.is_suitable && viz.chart_type !== "table" && viz.chart_type !== "kpi" && msg.records.length >= 2)
+                                    : (msg.records.length >= 2 && Object.keys(msg.records[0] || {}).length >= 2)
+                                );
 
-                                  <button
-                                    onClick={() => {
-                                      const updated = [...messages];
-                                      updated[idx].activeTab = "chart";
-                                      if (!updated[idx].chartType) updated[idx].chartType = "bar";
-                                      setMessages(updated);
-                                    }}
-                                    className={`flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-medium transition cursor-pointer ${
-                                      msg.activeTab === "chart"
-                                        ? "bg-white text-[#172B4D] border border-[#E2E8F0] shadow-xs"
-                                        : "text-[#64748B] hover:text-[#172B4D]"
-                                    }`}
-                                  >
-                                    <BarChart3 size={12} className={msg.activeTab === "chart" ? "text-[#168C88]" : "text-[#64748B]"} />
-                                    <span>Chart View</span>
-                                  </button>
-                                </>
-                              )}
+                                return (
+                                  <>
+                                    {hasKpis && (
+                                      <button
+                                        onClick={() => {
+                                          const updated = [...messages];
+                                          updated[idx].activeTab = "kpi";
+                                          setMessages(updated);
+                                        }}
+                                        className={`flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-medium transition cursor-pointer ${
+                                          msg.activeTab === "kpi"
+                                            ? "bg-white text-[#172B4D] border border-[#E2E8F0] shadow-xs"
+                                            : "text-[#64748B] hover:text-[#172B4D]"
+                                        }`}
+                                      >
+                                        <TrendingUp size={12} className={msg.activeTab === "kpi" ? "text-[#168C88]" : "text-[#64748B]"} />
+                                        <span>KPI View</span>
+                                      </button>
+                                    )}
+
+                                    <button
+                                      onClick={() => {
+                                        const updated = [...messages];
+                                        updated[idx].activeTab = "table";
+                                        setMessages(updated);
+                                      }}
+                                      className={`flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-medium transition cursor-pointer ${
+                                        msg.activeTab === "table"
+                                          ? "bg-white text-[#172B4D] border border-[#E2E8F0] shadow-xs"
+                                          : "text-[#64748B] hover:text-[#172B4D]"
+                                      }`}
+                                    >
+                                      <Table size={12} className={msg.activeTab === "table" ? "text-[#168C88]" : "text-[#64748B]"} />
+                                      <span>Table View</span>
+                                    </button>
+
+                                    {isChartSuitable && (
+                                      <button
+                                        onClick={() => {
+                                          const updated = [...messages];
+                                          updated[idx].activeTab = "chart";
+                                          if (!updated[idx].chartType) updated[idx].chartType = "bar";
+                                          setMessages(updated);
+                                        }}
+                                        className={`flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-medium transition cursor-pointer ${
+                                          msg.activeTab === "chart"
+                                            ? "bg-white text-[#172B4D] border border-[#E2E8F0] shadow-xs"
+                                            : "text-[#64748B] hover:text-[#172B4D]"
+                                        }`}
+                                      >
+                                        <BarChart3 size={12} className={msg.activeTab === "chart" ? "text-[#168C88]" : "text-[#64748B]"} />
+                                        <span>Chart View</span>
+                                      </button>
+                                    )}
+                                  </>
+                                );
+                              })()}
                             </div>
 
                             <div className="flex items-center gap-1 flex-wrap">
@@ -931,6 +1019,19 @@ export default function ChatBox({ messages, setMessages, question, setQuestion, 
                             </div>
                           )}
 
+                          {/* KPI Summary Card(s) Container */}
+                          {msg.activeTab === "kpi" && msg.records && msg.records.length > 0 && (
+                            <InnerKpiCards
+                              records={msg.records}
+                              kpis={msg.visualization?.kpis}
+                              onInspectTable={() => {
+                                const updated = [...messages];
+                                updated[idx].activeTab = "table";
+                                setMessages(updated);
+                              }}
+                            />
+                          )}
+
                           {/* Table Container */}
                           {msg.activeTab === "table" && msg.records && (
                             <InnerTable records={msg.records} />
@@ -940,7 +1041,8 @@ export default function ChatBox({ messages, setMessages, question, setQuestion, 
                           {msg.activeTab === "chart" && msg.records && (
                             <InnerChart 
                               records={msg.records} 
-                              type={msg.chartType || "bar"} 
+                              type={msg.chartType || "bar"}
+                              viz={msg.visualization}
                               onChangeType={(type) => {
                                 const updated = [...messages];
                                 updated[idx].chartType = type;
@@ -1203,93 +1305,397 @@ function LoadingText() {
   );
 }
 
+function humanizeLabel(colName?: string | null): string {
+  if (!colName) return "";
+  return colName
+    .replace(/[`"]/g, "")
+    .replace(/_/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .split(" ")
+    .map((w) => (["id", "pct", "kpi", "sku", "mom", "yoy"].includes(w.toLowerCase()) ? w.toUpperCase() : w.charAt(0).toUpperCase() + w.slice(1)))
+    .join(" ");
+}
+
+function formatMetricNumber(val: any): string {
+  if (val === null || val === undefined) return "—";
+  if (typeof val === "boolean") return String(val);
+  const num = typeof val === "number" ? val : Number(String(val).replace(/,/g, ""));
+  if (!Number.isNaN(num) && String(val).trim() !== "") {
+    if (Number.isInteger(num)) return num.toLocaleString();
+    return num.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  }
+  return String(val);
+}
+
+function isNumericSample(records: Record<string, any>[], key: string): boolean {
+  const nonNull = records
+    .slice(0, 25)
+    .map((r) => r[key])
+    .filter((v) => v !== null && v !== undefined && String(v).trim() !== "");
+  if (nonNull.length === 0) return false;
+  return nonNull.every((v) => typeof v !== "boolean" && !Number.isNaN(Number(String(v).replace(/,/g, ""))));
+}
+
+function isTemporalKeyOrVal(key: string, records: Record<string, any>[]): boolean {
+  const kl = key.toLowerCase();
+  if (/birth|dob/.test(kl)) return false;
+  if (/(amount|revenue|sales|price|cost|salary|count|total|sum|avg|average|min|max|qty|quantity|discount|profit|margin|rate|ratio|pct|score)/.test(kl)) {
+    return false;
+  }
+  const nonNull = records
+    .slice(0, 20)
+    .map((r) => r[key])
+    .filter((v) => v !== null && v !== undefined && String(v).trim() !== "");
+  const dateRe = /^(\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2}(:\d{2})?)?|\d{4}-\d{2}|\d{4}-Q[1-4]|(19|20)\d{2})$/;
+  if (isNumericSample(records, key)) {
+    return /(year|yr)/.test(kl) && nonNull.every((v) => /^(19|20)\d{2}$/.test(String(v).trim()));
+  }
+  if (/(date|month|year|quarter|week|period|ym)/.test(kl)) return true;
+  if (nonNull.length === 0) return false;
+  return nonNull.every((v) => dateRe.test(String(v).trim()));
+}
+
+function inferFallbackVisualization(records: Record<string, any>[], sql: string): VisualizationPlan {
+  if (!records || records.length === 0) {
+    return { result_shape: "empty", presentation_mode: "table", recommended_tab: "table", chart_type: "table", is_suitable: false };
+  }
+  const keys = Object.keys(records[0] || {});
+  const temporalCols = keys.filter((k) => isTemporalKeyOrVal(k, records));
+  const numericCols = keys.filter((k) => !temporalCols.includes(k) && isNumericSample(records, k));
+  const nonNumericCols = keys.filter((k) => !numericCols.includes(k));
+  const hasGroupOrAgg = /\b(group\s+by|count\s*\(|sum\s*\(|avg\s*\(|min\s*\(|max\s*\()\b/i.test(sql || "");
+
+  if (records.length === 1 && numericCols.length >= 1 && nonNumericCols.length === 0) {
+    const kpis: KpiItem[] = numericCols.map((c) => ({
+      key: c,
+      label: humanizeLabel(c),
+      value: records[0][c],
+      formatted_value: formatMetricNumber(records[0][c]),
+    }));
+    return {
+      result_shape: kpis.length === 1 ? "scalar_kpi" : "multi_kpi",
+      presentation_mode: "kpi",
+      recommended_tab: "kpi",
+      chart_type: "kpi",
+      is_suitable: false,
+      kpis,
+    };
+  }
+
+  const labelKey = temporalCols[0] || nonNumericCols[0] || "";
+  const valueKey = numericCols.find((c) => c !== labelKey) || "";
+  if (records.length >= 2 && labelKey && valueKey && labelKey !== valueKey && (hasGroupOrAgg || keys.length === 2)) {
+    const isTemporal = temporalCols.includes(labelKey);
+    const hasTopN = /\blimit\s+\d+/i.test(sql || "") && !isTemporal;
+    const chartType = isTemporal ? "line" : hasTopN || records.length > 10 ? "horizontal_bar" : "bar";
+    return {
+      result_shape: isTemporal ? "time_series" : hasTopN ? "top_n" : "categorical_grouped",
+      presentation_mode: "chart",
+      recommended_tab: "chart",
+      chart_type: chartType,
+      is_suitable: true,
+      label_key: labelKey,
+      value_key: valueKey,
+      x_key: chartType === "horizontal_bar" ? valueKey : labelKey,
+      y_key: chartType === "horizontal_bar" ? labelKey : valueKey,
+      x_label: humanizeLabel(chartType === "horizontal_bar" ? valueKey : labelKey),
+      y_label: humanizeLabel(chartType === "horizontal_bar" ? labelKey : valueKey),
+      chronological: isTemporal,
+    };
+  }
+
+  return {
+    result_shape: "tabular",
+    presentation_mode: "table",
+    recommended_tab: "table",
+    chart_type: "table",
+    is_suitable: false,
+  };
+}
+
+// Prominent KPI Card(s) Component for Scalar & Multi-Metric Aggregate Results
+function InnerKpiCards({
+  records,
+  kpis,
+  onInspectTable,
+}: {
+  records: Record<string, any>[];
+  kpis?: KpiItem[];
+  onInspectTable: () => void;
+}) {
+  const row = records[0] || {};
+  const resolvedKpis: KpiItem[] =
+    kpis && kpis.length > 0
+      ? kpis
+      : Object.keys(row).map((k) => ({
+          key: k,
+          label: humanizeLabel(k),
+          value: row[k],
+          formatted_value: formatMetricNumber(row[k]),
+        }));
+
+  const isSingle = resolvedKpis.length === 1;
+
+  return (
+    <div className="p-4 bg-gradient-to-br from-[#F8FAFC] to-white">
+      <div
+        className={
+          isSingle
+            ? "max-w-sm"
+            : "grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3"
+        }
+      >
+        {resolvedKpis.map((kpi) => (
+          <div
+            key={kpi.key}
+            className="bg-white border border-[#E2E8F0] rounded-xl p-4 shadow-xs flex flex-col justify-between gap-2 hover:border-[#168C88]/40 transition"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] font-bold text-[#64748B] uppercase tracking-wider">
+                {kpi.label}
+              </span>
+              <div className="w-6 h-6 rounded-lg bg-[#168C88]/10 text-[#168C88] flex items-center justify-center shrink-0">
+                <TrendingUp size={13} />
+              </div>
+            </div>
+
+            <div className="text-2xl sm:text-3xl font-bold text-[#172B4D] tracking-tight tabular-nums">
+              {kpi.formatted_value}
+            </div>
+
+            {kpi.subtitle && (
+              <div className="text-[11px] font-medium text-[#475569] bg-[#F8FAFC] border border-[#E2E8F0] rounded-md px-2 py-1 truncate" title={kpi.subtitle}>
+                {kpi.subtitle}
+              </div>
+            )}
+
+            <div className="flex items-center justify-between pt-1 border-t border-slate-100 text-[10px] text-[#94A3B8]">
+              <span>Verified SQL aggregate</span>
+              <button
+                onClick={onInspectTable}
+                className="text-[#168C88] hover:underline font-medium cursor-pointer"
+              >
+                View Table
+              </button>
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
 // Inner SVG Chart Renderer Component with enterprise styling
 function InnerChart({ 
   records,
   type = "bar",
+  viz,
   onChangeType
 }: { 
   records: Record<string, any>[];
-  type: "bar" | "line" | "pie";
-  onChangeType: (type: "bar" | "line" | "pie") => void;
+  type: "bar" | "horizontal_bar" | "line" | "pie";
+  viz?: VisualizationPlan;
+  onChangeType: (type: "bar" | "horizontal_bar" | "line" | "pie") => void;
 }) {
   const keys = Object.keys(records[0] || {});
-  
-  let valueKey = keys.find(k => typeof records[0][k] === "number");
-  let labelKey = keys.find(k => k !== valueKey);
+  const temporalCols = keys.filter((k) => isTemporalKeyOrVal(k, records));
+  const numericCols = keys.filter((k) => !temporalCols.includes(k) && isNumericSample(records, k));
+  const nonNumericCols = keys.filter((k) => !numericCols.includes(k));
 
-  if (!valueKey) {
-    valueKey = keys.find(k => !isNaN(parseFloat(records[0][k])));
-  }
-  if (!labelKey) {
-    labelKey = keys[0];
-  }
+  const labelKey =
+    (viz?.label_key && keys.includes(viz.label_key) ? viz.label_key : undefined) ||
+    temporalCols[0] ||
+    nonNumericCols[0] ||
+    "";
+  const valueKey =
+    (viz?.value_key && keys.includes(viz.value_key) && viz.value_key !== labelKey ? viz.value_key : undefined) ||
+    numericCols.find((k) => k !== labelKey) ||
+    "";
 
-  if (!valueKey) {
+  if (!valueKey || !labelKey || labelKey === valueKey || records.length < 2) {
     return (
       <div className="p-4 text-center text-xs text-[#64748B]">
         <Info size={15} className="mx-auto mb-1 text-[#94A3B8]" />
-        No numeric columns found to construct visualization.
+        {viz?.unsuitable_reason || "This query result is best viewed as a KPI or Table rather than a chart."}
       </div>
     );
   }
 
-  const cleanRecords = records.slice(0, 10);
-  const labels = cleanRecords.map(r => String(r[labelKey!] ?? "Unknown"));
+  const maxItems = viz?.max_display_items || (type === "horizontal_bar" ? 12 : 10);
+  let orderedRecords = [...records];
+  if (type === "line" && (viz?.chronological || temporalCols.includes(labelKey))) {
+    orderedRecords.sort((a, b) => String(a[labelKey] ?? "").localeCompare(String(b[labelKey] ?? "")));
+  }
+  const cleanRecords = orderedRecords.slice(0, maxItems);
+
+  const labels = cleanRecords.map(r => String(r[labelKey] ?? "Unknown"));
   const values = cleanRecords.map(r => {
-    const v = parseFloat(r[valueKey!]);
-    return isNaN(v) ? 0 : v;
+    const num = Number(String(r[valueKey] ?? 0).replace(/,/g, ""));
+    return Number.isNaN(num) ? 0 : num;
   });
 
+  const labelTitle = humanizeLabel(labelKey);
+  const valueTitle = humanizeLabel(valueKey);
   const maxValue = Math.max(...values, 1);
   const minValue = Math.min(...values, 0);
-  const range = maxValue - minValue;
+  const range = maxValue - minValue || 1;
 
-  const width = 500;
-  const height = 180;
-  const paddingLeft = 65;
-  const paddingRight = 15;
-  const paddingTop = 15;
-  const paddingBottom = 30;
+  const formatCompactTick = (val: number) => {
+    if (Math.abs(val) >= 1_000_000) return (val / 1_000_000).toFixed(1) + "M";
+    if (Math.abs(val) >= 1_000) return (val / 1_000).toFixed(val % 1000 === 0 ? 0 : 1) + "k";
+    if (Number.isInteger(val)) return String(val);
+    return val.toFixed(1);
+  };
+
+  // Horizontal Bar layout (category on Y-axis, measure on X-axis)
+  if (type === "horizontal_bar") {
+    const hWidth = 540;
+    const rowStep = 28;
+    const padTop = 18;
+    const padBottom = 38;
+    const padLeft = 148;
+    const padRight = 58;
+    const hHeight = Math.max(175, cleanRecords.length * rowStep + padTop + padBottom);
+    const barAreaWidth = hWidth - padLeft - padRight;
+
+    return (
+      <div className="p-3 space-y-3">
+        <div className="flex justify-between items-center text-xs font-medium flex-wrap gap-2">
+          <span className="text-[#172B4D]">
+            {viz?.title || (
+              <>
+                <strong className="font-semibold">{valueTitle}</strong> by <strong className="font-semibold">{labelTitle}</strong>
+              </>
+            )}{" "}
+            {records.length > cleanRecords.length && (
+              <span className="text-[10px] text-[#64748B] font-normal">(Top {cleanRecords.length} of {records.length} shown)</span>
+            )}
+          </span>
+          <div className="flex border border-[#E2E8F0] rounded-md overflow-hidden bg-[#F8FAFC] p-0.5">
+            {(["bar", "horizontal_bar", "line", "pie"] as const).map((t) => (
+              <button
+                key={t}
+                onClick={() => onChangeType(t)}
+                className={`p-0.5 px-2 text-[10px] font-medium cursor-pointer rounded ${
+                  type === t ? "bg-white text-[#172B4D] shadow-xs border border-[#E2E8F0]" : "text-[#64748B] hover:text-[#172B4D]"
+                }`}
+              >
+                {t === "horizontal_bar" ? "Horizontal" : t.charAt(0).toUpperCase() + t.slice(1)}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="bg-[#F8FAFC] border border-[#E2E8F0] rounded-xl p-3 flex justify-center">
+          <svg width="100%" height={hHeight} viewBox={`0 0 ${hWidth} ${hHeight}`} className="max-w-[540px]">
+            {[0, 0.25, 0.5, 0.75, 1].map((ratio, gIdx) => {
+              const gx = padLeft + ratio * barAreaWidth;
+              const gVal = ratio * maxValue;
+              return (
+                <g key={gIdx}>
+                  <line x1={gx} y1={padTop} x2={gx} y2={hHeight - padBottom} stroke="#E2E8F0" strokeWidth="1" strokeDasharray="3 3" />
+                  <text x={gx} y={hHeight - padBottom + 13} textAnchor="middle" fill="#64748B" fontSize="8" fontFamily="monospace">
+                    {formatCompactTick(gVal)}
+                  </text>
+                </g>
+              );
+            })}
+
+            {cleanRecords.map((_, i) => {
+              const y = padTop + i * rowStep + 4;
+              const barH = 18;
+              const v = Math.max(0, values[i]);
+              const bw = Math.max(3, (v / (maxValue || 1)) * barAreaWidth);
+              const lbl = labels[i];
+              const shortLbl = lbl.length > 20 ? lbl.slice(0, 19) + "…" : lbl;
+              return (
+                <g key={i}>
+                  <text x={padLeft - 8} y={y + 12} textAnchor="end" fill="#172B4D" fontSize="9.5" fontWeight="500">
+                    {shortLbl}
+                    <title>{`${lbl}: ${formatMetricNumber(values[i])}`}</title>
+                  </text>
+                  <rect
+                    x={padLeft}
+                    y={y}
+                    width={bw}
+                    height={barH}
+                    rx="4"
+                    className="fill-[#168C88] hover:fill-[#137774] transition-colors cursor-pointer"
+                  >
+                    <title>{`${lbl}: ${formatMetricNumber(values[i])}`}</title>
+                  </rect>
+                  <text x={padLeft + bw + 6} y={y + 12} fill="#475569" fontSize="9" fontWeight="600" fontFamily="monospace">
+                    {formatCompactTick(values[i])}
+                  </text>
+                </g>
+              );
+            })}
+
+            {/* Axis Titles */}
+            <text x={padLeft + barAreaWidth / 2} y={hHeight - 6} textAnchor="middle" fill="#64748B" fontSize="9" fontWeight="600">
+              {valueTitle}
+            </text>
+          </svg>
+        </div>
+      </div>
+    );
+  }
+
+  const maxLabelLen = Math.max(...labels.map((l) => l.length), 0);
+  const rotateLabels = maxLabelLen > 8 || cleanRecords.length > 5;
+  const width = 540;
+  const height = rotateLabels ? 210 : 195;
+  const paddingLeft = 68;
+  const paddingRight = 20;
+  const paddingTop = 16;
+  const paddingBottom = rotateLabels ? 56 : 42;
 
   const graphWidth = width - paddingLeft - paddingRight;
   const graphHeight = height - paddingTop - paddingBottom;
 
   const points = cleanRecords.map((_, idx) => {
-    const x = paddingLeft + (idx * (graphWidth / (cleanRecords.length - 1 || 1)));
+    const x = cleanRecords.length === 1
+      ? paddingLeft + graphWidth / 2
+      : paddingLeft + (idx * (graphWidth / (cleanRecords.length - 1)));
     const ratio = range === 0 ? 0.5 : (values[idx] - minValue) / range;
     const y = paddingTop + graphHeight - (ratio * graphHeight);
     return { x, y, label: labels[idx], value: values[idx] };
   });
 
+  // For vertical bars with N items, center bars nicely inside N equal slots
+  const slotWidth = graphWidth / Math.max(cleanRecords.length, 1);
+
   return (
     <div className="p-3 space-y-3">
-      <div className="flex justify-between items-center text-xs font-medium">
+      <div className="flex justify-between items-center text-xs font-medium flex-wrap gap-2">
         <span className="text-[#172B4D]">
-          Visual: <strong className="font-semibold">{valueKey}</strong> by <strong className="font-semibold">{labelKey}</strong> {records.length > 10 && <span className="text-[10px] text-[#64748B] font-normal">(Top 10 shown)</span>}
+          {viz?.title || (
+            <>
+              <strong className="font-semibold">{valueTitle}</strong> by <strong className="font-semibold">{labelTitle}</strong>
+            </>
+          )}{" "}
+          {records.length > cleanRecords.length && (
+            <span className="text-[10px] text-[#64748B] font-normal">(Top {cleanRecords.length} of {records.length} shown)</span>
+          )}
         </span>
         <div className="flex border border-[#E2E8F0] rounded-md overflow-hidden bg-[#F8FAFC] p-0.5">
-          <button
-            onClick={() => onChangeType("bar")}
-            className={`p-0.5 px-2 text-[10px] font-medium cursor-pointer rounded ${
-              type === "bar" ? "bg-white text-[#172B4D] shadow-xs border border-[#E2E8F0]" : "text-[#64748B] hover:text-[#172B4D]"
-            }`}
-          >
-            Bar
-          </button>
-          <button
-            onClick={() => onChangeType("line")}
-            className={`p-0.5 px-2 text-[10px] font-medium cursor-pointer rounded ${
-              type === "line" ? "bg-white text-[#172B4D] shadow-xs border border-[#E2E8F0]" : "text-[#64748B] hover:text-[#172B4D]"
-            }`}
-          >
-            Line
-          </button>
+          {(["bar", "horizontal_bar", "line", "pie"] as const).map((t) => (
+            <button
+              key={t}
+              onClick={() => onChangeType(t)}
+              className={`p-0.5 px-2 text-[10px] font-medium cursor-pointer rounded ${
+                type === t ? "bg-white text-[#172B4D] shadow-xs border border-[#E2E8F0]" : "text-[#64748B] hover:text-[#172B4D]"
+              }`}
+            >
+              {t === "horizontal_bar" ? "Horizontal" : t.charAt(0).toUpperCase() + t.slice(1)}
+            </button>
+          ))}
         </div>
       </div>
 
       <div className="bg-[#F8FAFC] border border-[#E2E8F0] rounded-xl p-3 flex justify-center">
-        <svg width="100%" height={height} viewBox={`0 0 ${width} ${height}`} className="max-w-[440px]">
+        <svg width="100%" height={height} viewBox={`0 0 ${width} ${height}`} className="max-w-[540px]">
           {type !== "pie" && [0, 0.25, 0.5, 0.75, 1].map((ratio, gridIdx) => {
             const y = paddingTop + graphHeight - ratio * graphHeight;
             const gridVal = minValue + ratio * range;
@@ -1309,26 +1715,53 @@ function InnerChart({
                   y={y + 3}
                   textAnchor="end"
                   fill="#64748B"
-                  fontSize="8"
+                  fontSize="8.5"
                   fontFamily="monospace"
                   fontWeight="bold"
                 >
-                  {gridVal >= 1000000 
-                    ? (gridVal / 1000000).toFixed(1) + "M"
-                    : gridVal >= 1000
-                    ? (gridVal / 1000).toFixed(0) + "k"
-                    : gridVal.toFixed(0)}
+                  {formatCompactTick(gridVal)}
                 </text>
               </g>
             );
           })}
 
+          {type !== "pie" && (
+            <>
+              <text
+                x={14}
+                y={paddingTop + graphHeight / 2}
+                textAnchor="middle"
+                fill="#64748B"
+                fontSize="9"
+                fontWeight="600"
+                transform={`rotate(-90, 14, ${paddingTop + graphHeight / 2})`}
+              >
+                {valueTitle}
+              </text>
+              <text
+                x={paddingLeft + graphWidth / 2}
+                y={height - 6}
+                textAnchor="middle"
+                fill="#64748B"
+                fontSize="9"
+                fontWeight="600"
+              >
+                {labelTitle}
+              </text>
+            </>
+          )}
+
           {type === "bar" && 
-            points.map((pt, barIdx) => {
-              const barWidth = Math.max(graphWidth / points.length * 0.45, 6);
-              const barX = pt.x - barWidth / 2;
-              const barY = pt.y;
-              const barHeight = paddingTop + graphHeight - pt.y;
+            cleanRecords.map((_, barIdx) => {
+              const slotX = paddingLeft + barIdx * slotWidth + slotWidth / 2;
+              const barWidth = Math.min(48, Math.max(slotWidth * 0.55, 10));
+              const barX = slotX - barWidth / 2;
+              const ratio = range === 0 ? 0.5 : (values[barIdx] - minValue) / range;
+              const barY = paddingTop + graphHeight - ratio * graphHeight;
+              const barHeight = paddingTop + graphHeight - barY;
+              const lbl = labels[barIdx];
+              const shortLbl = lbl.length > 14 ? lbl.slice(0, 13) + "…" : lbl;
+              const lblY = paddingTop + graphHeight + 14;
 
               return (
                 <g key={barIdx} className="group">
@@ -1340,17 +1773,17 @@ function InnerChart({
                     rx="3"
                     className="fill-[#168C88] hover:fill-[#137774] transition-colors cursor-pointer"
                   />
-                  <title>{`${pt.label}: ${pt.value.toLocaleString()}`}</title>
+                  <title>{`${lbl}: ${formatMetricNumber(values[barIdx])}`}</title>
                   <text
-                    x={pt.x}
-                    y={height - 15}
-                    textAnchor="middle"
+                    x={slotX}
+                    y={lblY}
+                    textAnchor={rotateLabels ? "end" : "middle"}
                     fill="#64748B"
-                    fontSize="8"
+                    fontSize="8.5"
                     fontWeight="500"
-                    transform={`rotate(-15, ${pt.x}, ${height - 15})`}
+                    transform={rotateLabels ? `rotate(-22, ${slotX}, ${lblY})` : undefined}
                   >
-                    {pt.label.length > 8 ? pt.label.slice(0, 7) + ".." : pt.label}
+                    {shortLbl}
                   </text>
                 </g>
               );
@@ -1380,28 +1813,34 @@ function InnerChart({
                 strokeLinejoin="round"
               />
               
-              {points.map((pt, circleIdx) => (
-                <g key={circleIdx} className="group">
-                  <circle
-                    cx={pt.x}
-                    cy={pt.y}
-                    r="3.5"
-                    className="fill-white stroke-[#168C88] stroke-2 hover:fill-[#168C88] transition-colors cursor-pointer"
-                  />
-                  <title>{`${pt.label}: ${pt.value.toLocaleString()}`}</title>
-                  <text
-                    x={pt.x}
-                    y={height - 15}
-                    textAnchor="middle"
-                    fill="#64748B"
-                    fontSize="8"
-                    fontWeight="500"
-                    transform={`rotate(-15, ${pt.x}, ${height - 15})`}
-                  >
-                    {pt.label.length > 8 ? pt.label.slice(0, 7) + ".." : pt.label}
-                  </text>
-                </g>
-              ))}
+              {points.map((pt, circleIdx) => {
+                const lblY = paddingTop + graphHeight + 14;
+                const showTick = points.length <= 8 || circleIdx % Math.ceil(points.length / 8) === 0 || circleIdx === points.length - 1;
+                return (
+                  <g key={circleIdx} className="group">
+                    <circle
+                      cx={pt.x}
+                      cy={pt.y}
+                      r="3.5"
+                      className="fill-white stroke-[#168C88] stroke-2 hover:fill-[#168C88] transition-colors cursor-pointer"
+                    />
+                    <title>{`${pt.label}: ${formatMetricNumber(pt.value)}`}</title>
+                    {showTick && (
+                      <text
+                        x={pt.x}
+                        y={lblY}
+                        textAnchor={rotateLabels ? "end" : "middle"}
+                        fill="#64748B"
+                        fontSize="8.5"
+                        fontWeight="500"
+                        transform={rotateLabels ? `rotate(-20, ${pt.x}, ${lblY})` : undefined}
+                      >
+                        {pt.label.length > 12 ? pt.label.slice(0, 11) + "…" : pt.label}
+                      </text>
+                    )}
+                  </g>
+                );
+              })}
             </g>
           )}
 
@@ -1409,7 +1848,7 @@ function InnerChart({
             const total = values.reduce((acc, v) => acc + Math.max(0, v), 0) || 1;
             const palette = ["#168C88", "#2B6CB0", "#D97706", "#7C3AED", "#DB2777", "#059669", "#475569", "#0EA5E9"];
             const cx = 155;
-            const cy = 90;
+            const cy = 92;
             const r = 68;
             let currentAngle = -Math.PI / 2;
 
@@ -1432,11 +1871,11 @@ function InnerChart({
                   return (
                     <g key={pIdx}>
                       <path d={d} fill={color} stroke="#FFFFFF" strokeWidth="1.5">
-                        <title>{`${pt.label}: ${pt.value.toLocaleString()} (${((val / total) * 100).toFixed(1)}%)`}</title>
+                        <title>{`${pt.label}: ${formatMetricNumber(pt.value)} (${((val / total) * 100).toFixed(1)}%)`}</title>
                       </path>
                       <rect x={265} y={18 + pIdx * 18} width={10} height={10} rx={2} fill={color} />
                       <text x={282} y={27 + pIdx * 18} fill="#172B4D" fontSize="9" fontWeight="500">
-                        {`${pt.label.length > 16 ? pt.label.slice(0, 15) + ".." : pt.label} (${((val / total) * 100).toFixed(1)}%)`}
+                        {`${pt.label.length > 18 ? pt.label.slice(0, 17) + "…" : pt.label} (${((val / total) * 100).toFixed(1)}%)`}
                       </text>
                     </g>
                   );

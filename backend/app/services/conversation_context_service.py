@@ -834,18 +834,415 @@ def _find_matching_categorical_column_for_value(
 # 4. Context-Aware Chart Suitability & Visualization Planning
 # ---------------------------------------------------------------------------
 
+def _humanize_column_label(col_name: Optional[str]) -> str:
+    """Converts a SQL column/alias name into a clean, readable display label."""
+    if not col_name:
+        return ""
+    cleaned = col_name.strip().strip("`").strip('"')
+    cleaned = re.sub(r"\s+", " ", cleaned.replace("_", " ")).strip()
+    return " ".join(w.capitalize() if w.lower() not in ("pct", "id", "sku", "kpi", "mom", "yoy") else w.upper() for w in cleaned.split())
+
+
+def _format_kpi_display_value(val: Any) -> str:
+    """Formats numeric scalar KPI values cleanly without assuming a specific currency symbol."""
+    if val is None:
+        return "—"
+    if isinstance(val, bool):
+        return str(val)
+    try:
+        num = float(str(val).replace(",", ""))
+        if num.is_integer():
+            return f"{int(num):,}"
+        return f"{num:,.2f}"
+    except (ValueError, TypeError):
+        return str(val)
+
+
+def _is_identifier_col_name(col_name: str) -> bool:
+    cl = (col_name or "").strip().lower()
+    return bool(re.match(r"^(id|.*_id|.*_code|.*_key|zip|zipcode|postal_code|phone|mobile|ssn|pin)$", cl))
+
+
+def _is_temporal_value_sample(values: List[Any]) -> bool:
+    """Detects ISO dates, YYYY-MM months, YYYY-QN quarters, or 4-digit years in non-null sample values."""
+    non_null = [str(v).strip() for v in values if v is not None and str(v).strip() != ""]
+    if not non_null:
+        return False
+    date_re = re.compile(
+        r"^("
+        r"\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2}(:\d{2})?)?|"
+        r"\d{4}-\d{2}|"
+        r"\d{4}-Q[1-4]|"
+        r"(19|20)\d{2}"
+        r")$"
+    )
+    matched = sum(1 for s in non_null if date_re.match(s))
+    return matched >= max(1, int(0.8 * len(non_null)))
+
+
+def _parse_temporal_sort_key(val: Any) -> Optional[Tuple[int, ...]]:
+    """Returns a chronological tuple key for date/month/quarter/year strings, or None if invalid."""
+    if val is None:
+        return None
+    s = str(val).strip()
+    if not s:
+        return None
+    m_iso = re.match(r"^(\d{4})-(\d{2})-(\d{2})", s)
+    if m_iso:
+        return (int(m_iso.group(1)), int(m_iso.group(2)), int(m_iso.group(3)))
+    m_ym = re.match(r"^(\d{4})-(\d{2})$", s)
+    if m_ym:
+        return (int(m_ym.group(1)), int(m_ym.group(2)), 1)
+    m_q = re.match(r"^(\d{4})-Q([1-4])$", s, re.IGNORECASE)
+    if m_q:
+        return (int(m_q.group(1)), int(m_q.group(2)) * 3, 1)
+    m_y = re.match(r"^((?:19|20)\d{2})$", s)
+    if m_y:
+        return (int(m_y.group(1)), 1, 1)
+    return None
+
+
 def _is_temporal_label_name(col_name: str, sql: Optional[str] = None) -> bool:
     if not col_name:
         return False
     cl = col_name.lower()
     if _is_birth_date_col(cl):
         return False
+    if sql and re.search(rf"\b(DATE_FORMAT|YEAR|MONTH|QUARTER|WEEK|DATE)\s*\([^)]*\)\s+AS\s+`?{re.escape(col_name)}`?", sql, re.IGNORECASE):
+        return True
+    if re.search(r"(amount|revenue|sales|price|cost|salary|count|total|sum|avg|average|min|max|qty|quantity|discount|profit|margin|rate|ratio|pct|score)", cl):
+        return False
     temporal_markers = ("date", "month", "year", "quarter", "week", "day", "period", "time", "created_at", "ym")
-    if any(m in cl for m in temporal_markers):
-        return True
-    if sql and re.search(r"\b(DATE_FORMAT|YEAR|MONTH|QUARTER|WEEK)\s*\(", sql, re.IGNORECASE):
-        return True
-    return False
+    return any(m in cl for m in temporal_markers)
+
+
+def _inspect_result_columns(
+    records: List[Dict[str, Any]],
+    sql: Optional[str] = None,
+    sql_state: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """
+    Inspects sample rows across records (not only row 0) to classify numeric measures,
+    categorical dimensions, and temporal columns accurately.
+    """
+    keys = list(records[0].keys())
+    sample_rows = records[:50]
+    sql_metrics_text = " ".join((sql_state or {}).get("metrics") or []).lower()
+    has_agg = bool((sql_state or {}).get("aggregations") or (sql_metrics_text != ""))
+
+    numeric_cols: List[str] = []
+    measure_cols: List[str] = []
+    non_numeric_cols: List[str] = []
+    temporal_cols: List[str] = []
+
+    for k in keys:
+        non_null_vals = [r.get(k) for r in sample_rows if r.get(k) is not None and str(r.get(k)).strip() != ""]
+
+        is_num = False
+        if non_null_vals:
+            parsed_ok = True
+            for v in non_null_vals:
+                if isinstance(v, bool):
+                    parsed_ok = False
+                    break
+                if isinstance(v, (int, float)):
+                    continue
+                try:
+                    float(str(v).replace(",", ""))
+                except (ValueError, TypeError):
+                    parsed_ok = False
+                    break
+            is_num = parsed_ok
+
+        is_temp_name = _is_temporal_label_name(k, sql=sql)
+        is_temp_vals = _is_temporal_value_sample(non_null_vals) if not _is_birth_date_col(k) else False
+
+        if is_num:
+            # Treat numeric columns as temporal ONLY when SQL explicitly projected a date part
+            # (e.g. YEAR(order_date), MONTH(order_date)) OR sample values are 4-digit years with temporal name.
+            is_sql_date_part = bool(
+                sql and re.search(rf"\b(YEAR|MONTH|QUARTER|WEEK)\s*\([^)]*\)\s+AS\s+`?{re.escape(k)}`?", sql, re.IGNORECASE)
+            )
+            if is_sql_date_part or (is_temp_name and is_temp_vals):
+                temporal_cols.append(k)
+                non_numeric_cols.append(k)
+                continue
+
+            numeric_cols.append(k)
+            is_agg_alias = has_agg and (
+                k.lower() in sql_metrics_text
+                or any(tok in k.lower() for tok in ("count", "sum", "total", "avg", "average", "min", "max", "rate", "ratio", "margin", "pct"))
+            )
+            if not _is_identifier_col_name(k) or is_agg_alias:
+                measure_cols.append(k)
+        else:
+            if is_temp_name or is_temp_vals:
+                temporal_cols.append(k)
+            non_numeric_cols.append(k)
+
+    return {
+        "keys": keys,
+        "numeric_cols": numeric_cols,
+        "measure_cols": measure_cols,
+        "non_numeric_cols": non_numeric_cols,
+        "temporal_cols": temporal_cols,
+    }
+
+
+def _classify_result_shape(
+    sql: Optional[str],
+    records: List[Dict[str, Any]],
+    question: Optional[str] = None,
+    dimensions: Optional[List[str]] = None,
+    schema_columns: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """
+    Classifies the actual SQL result into one of 6 analytical presentation shapes:
+    - scalar_kpi: Single scalar aggregate value (or 1-row single-entity extremum metric)
+    - multi_kpi: Single row containing multiple aggregated metrics
+    - time_series: Chronological grouped metrics with >= 2 distinct valid time points
+    - top_n: Ranked grouped top/bottom-N category comparison
+    - categorical_grouped: Aggregated/grouped categorical comparison (>= 2 categories)
+    - tabular: Ungrouped records, text-only results, or tables unsuitable for charting
+    """
+    sql_state = extract_sql_analytical_state(sql or "", schema_columns=schema_columns)
+    col_info = _inspect_result_columns(records, sql=sql, sql_state=sql_state)
+
+    keys = col_info["keys"]
+    measure_cols = col_info["measure_cols"]
+    numeric_cols = col_info["numeric_cols"]
+    non_numeric_cols = col_info["non_numeric_cols"]
+    temporal_cols = col_info["temporal_cols"]
+
+    sql_dims = dimensions or sql_state.get("dimensions") or []
+    sql_aggs = sql_state.get("aggregations") or []
+    has_group_by = bool(sql_dims or (sql and re.search(r"\bGROUP\s+BY\b", sql, re.IGNORECASE)))
+    is_agg_query = bool(sql_aggs or sql_state.get("metrics") or (sql and re.search(r"\b(COUNT|SUM|AVG|MIN|MAX)\s*\(", sql, re.IGNORECASE)))
+    limit_val = sql_state.get("limit_value")
+    q_low = (question or "").lower()
+
+    # Select best semantic dimension (label_col) and numeric metric (value_col) — NEVER equal
+    label_col = temporal_cols[0] if temporal_cols else (non_numeric_cols[0] if non_numeric_cols else "")
+    value_col = next((c for c in measure_cols if c != label_col), "")
+
+    # Case A: Single scalar value (1 row, 1 metric column; OR 1 row extremum with 1 label + 1 metric)
+    if len(records) == 1:
+        if len(keys) == 1 and numeric_cols:
+            col = keys[0]
+            val = records[0].get(col)
+            return {
+                "result_shape": "scalar_kpi",
+                "kpis": [{
+                    "key": col,
+                    "label": _humanize_column_label(col),
+                    "value": val,
+                    "formatted_value": _format_kpi_display_value(val),
+                }],
+                "label_col": "",
+                "value_col": col,
+                "is_temporal": False,
+                "valid_time_points": 0,
+                "has_duplicate_dates": False,
+                "is_agg_query": is_agg_query,
+                "has_group_by": has_group_by,
+                "limit_val": limit_val,
+                "col_info": col_info,
+            }
+
+        # Case B: Single row with multiple meaningful aggregated metrics (and NO categorical/ID text cols)
+        if len(measure_cols) >= 2 and len(non_numeric_cols) == 0 and (is_agg_query or len(measure_cols) == len(keys)):
+            kpis = [
+                {
+                    "key": c,
+                    "label": _humanize_column_label(c),
+                    "value": records[0].get(c),
+                    "formatted_value": _format_kpi_display_value(records[0].get(c)),
+                }
+                for c in measure_cols
+            ]
+            return {
+                "result_shape": "multi_kpi",
+                "kpis": kpis,
+                "label_col": "",
+                "value_col": measure_cols[0],
+                "is_temporal": False,
+                "valid_time_points": 0,
+                "has_duplicate_dates": False,
+                "is_agg_query": is_agg_query,
+                "has_group_by": has_group_by,
+                "limit_val": limit_val,
+                "col_info": col_info,
+            }
+
+        # Single-row grouped extremum (e.g. LIMIT 1 -> 1 label col + 1 metric col) -> scalar highlight KPI
+        if len(non_numeric_cols) == 1 and len(measure_cols) == 1 and (is_agg_query or has_group_by):
+            lbl = non_numeric_cols[0]
+            met = measure_cols[0]
+            val = records[0].get(met)
+            lbl_val = records[0].get(lbl)
+            return {
+                "result_shape": "scalar_kpi",
+                "kpis": [{
+                    "key": met,
+                    "label": _humanize_column_label(met),
+                    "value": val,
+                    "formatted_value": _format_kpi_display_value(val),
+                    "subtitle": f"{_humanize_column_label(lbl)}: {lbl_val}",
+                }],
+                "label_col": lbl,
+                "value_col": met,
+                "is_temporal": False,
+                "valid_time_points": 0,
+                "has_duplicate_dates": False,
+                "is_agg_query": is_agg_query,
+                "has_group_by": has_group_by,
+                "limit_val": limit_val,
+                "col_info": col_info,
+            }
+
+        # Any other single row (e.g. SELECT * ... LIMIT 1 raw record) -> tabular
+        return {
+            "result_shape": "tabular",
+            "kpis": [],
+            "label_col": label_col,
+            "value_col": value_col,
+            "is_temporal": False,
+            "valid_time_points": 0,
+            "has_duplicate_dates": False,
+            "is_agg_query": is_agg_query,
+            "has_group_by": has_group_by,
+            "limit_val": limit_val,
+            "col_info": col_info,
+        }
+
+    # Multi-row results: check Case F (Tabular unsuitable for charts) first
+    # Raw ungrouped queries like SELECT * FROM orders (no GROUP BY/aggregation, >3 columns or ID-heavy raw rows)
+    has_raw_id = any(_is_identifier_col_name(k) for k in keys)
+    is_raw_ungrouped = (not has_group_by and not is_agg_query) and (
+        len(keys) > 3
+        or has_raw_id
+        or len(non_numeric_cols) >= 2
+        or not label_col
+        or not value_col
+    )
+
+    if not label_col or not value_col or label_col == value_col or is_raw_ungrouped:
+        return {
+            "result_shape": "tabular",
+            "kpis": [],
+            "label_col": label_col,
+            "value_col": value_col,
+            "is_temporal": False,
+            "valid_time_points": 0,
+            "has_duplicate_dates": False,
+            "is_agg_query": is_agg_query,
+            "has_group_by": has_group_by,
+            "limit_val": limit_val,
+            "col_info": col_info,
+        }
+
+    # Inspect temporal suitability if label_col is temporal
+    is_temporal_col = label_col in temporal_cols
+    valid_time_vals = []
+    has_duplicate_dates = False
+    if is_temporal_col:
+        raw_time_vals = [r.get(label_col) for r in records]
+        valid_time_vals = [
+            str(v).strip()
+            for v in raw_time_vals
+            if v is not None and str(v).strip() != "" and (
+                _parse_temporal_sort_key(v) is not None or _is_temporal_label_name(label_col, sql=sql)
+            )
+        ]
+        # Distinct valid time points; require >= 2 and no duplicate x-values across rows
+        unique_times = set(valid_time_vals)
+        has_duplicate_dates = len(valid_time_vals) != len(unique_times)
+        if len(unique_times) >= 2 and not has_duplicate_dates:
+            return {
+                "result_shape": "time_series",
+                "kpis": [],
+                "label_col": label_col,
+                "value_col": value_col,
+                "is_temporal": True,
+                "valid_time_points": len(unique_times),
+                "has_duplicate_dates": False,
+                "is_agg_query": is_agg_query,
+                "has_group_by": has_group_by,
+                "limit_val": limit_val,
+                "col_info": col_info,
+            }
+
+        # Temporal column had duplicate dates -> prefer categorical breakdown if another categorical column exists
+        non_temp_cats = [c for c in non_numeric_cols if c not in temporal_cols]
+        if has_duplicate_dates and non_temp_cats and (has_group_by or is_agg_query):
+            label_col = non_temp_cats[0]
+            is_temporal_col = False
+        elif len(set(valid_time_vals)) < 2:
+            # Only 1 meaningful time point -> unsuitable for multi-point line/chart
+            return {
+                "result_shape": "tabular",
+                "kpis": [],
+                "label_col": label_col,
+                "value_col": value_col,
+                "is_temporal": True,
+                "valid_time_points": len(set(valid_time_vals)),
+                "has_duplicate_dates": has_duplicate_dates,
+                "is_agg_query": is_agg_query,
+                "has_group_by": has_group_by,
+                "limit_val": limit_val,
+                "col_info": col_info,
+            }
+
+    # Case E: Top-N / Bottom-N ranked grouped comparison (e.g. "top 5 products by revenue")
+    top_n_q, top_dir_q = _extract_top_n(q_low)
+    has_order_by = bool(sql_state.get("sort_order") or (sql and re.search(r"\bORDER\s+BY\b", sql, re.IGNORECASE)))
+    is_top_n_sql = (limit_val is not None and 2 <= limit_val <= 25 and has_order_by)
+    if (has_group_by or is_agg_query) and (top_n_q is not None or is_top_n_sql):
+        sort_dir = "asc" if (top_dir_q == "ASC" or (sql_state.get("sort_order") and "ASC" in sql_state["sort_order"].upper() and "DESC" not in sql_state["sort_order"].upper())) else "desc"
+        return {
+            "result_shape": "top_n",
+            "kpis": [],
+            "label_col": label_col,
+            "value_col": value_col,
+            "is_temporal": False,
+            "valid_time_points": 0,
+            "has_duplicate_dates": False,
+            "is_agg_query": is_agg_query,
+            "has_group_by": has_group_by,
+            "limit_val": limit_val or top_n_q,
+            "sort_direction": sort_dir,
+            "col_info": col_info,
+        }
+
+    # Case C: Categorical grouped results
+    if has_group_by or is_agg_query or (len(keys) == 2 and label_col and value_col):
+        return {
+            "result_shape": "categorical_grouped",
+            "kpis": [],
+            "label_col": label_col,
+            "value_col": value_col,
+            "is_temporal": False,
+            "valid_time_points": 0,
+            "has_duplicate_dates": False,
+            "is_agg_query": is_agg_query,
+            "has_group_by": has_group_by,
+            "limit_val": limit_val,
+            "col_info": col_info,
+        }
+
+    return {
+        "result_shape": "tabular",
+        "kpis": [],
+        "label_col": label_col,
+        "value_col": value_col,
+        "is_temporal": False,
+        "valid_time_points": 0,
+        "has_duplicate_dates": False,
+        "is_agg_query": is_agg_query,
+        "has_group_by": has_group_by,
+        "limit_val": limit_val,
+        "col_info": col_info,
+    }
 
 
 def validate_and_build_visualization_plan(
@@ -854,47 +1251,47 @@ def validate_and_build_visualization_plan(
     requested_chart_type: Optional[str] = None,
     dimensions: Optional[List[str]] = None,
     schema_columns: Optional[List[Dict[str, Any]]] = None,
+    question: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
-    Validates chart suitability against query structure and semantic rules (Section 5):
-    - Prevents time-series charts on birth dates.
-    - Prevents misleading line graphs on unordered nominal categories.
-    - Prevents charts on single scalar aggregates or non-numeric results.
-    - Enforces chronological ordering notes for date-based charts.
+    Classifies query results by shape (scalar_kpi, multi_kpi, categorical_grouped,
+    time_series, top_n, tabular) and selects an intelligent visualization plan:
+    - Prevents bogus axis-self charts on single scalar or multi-KPI aggregates.
+    - Recommends clean KPI cards for Case A/B, line charts for valid Case D time series,
+      horizontal bar charts for Case E Top-N or high-cardinality categories,
+      bar charts for Case C categorical comparisons, and tables for Case F raw records.
+    - Prevents time-series charts on birth dates or unordered nominal categories.
     """
     dimensions = dimensions or []
+    chart_requests = ("bar", "horizontal_bar", "line", "pie")
 
     if not records:
         return {
+            "result_shape": "empty",
+            "presentation_mode": "table",
             "chart_type": "table",
             "recommended_tab": "table",
-            "is_suitable": False if requested_chart_type in ("bar", "line", "pie") else True,
-            "unsuitable_reason": "No records were returned to visualize." if requested_chart_type in ("bar", "line", "pie") else None,
-            "suggested_alternative": "Broaden or remove filters to retrieve matching records." if requested_chart_type in ("bar", "line", "pie") else None,
+            "is_suitable": False if requested_chart_type in chart_requests else True,
+            "unsuitable_reason": "No records were returned to visualize." if requested_chart_type in chart_requests else None,
+            "suggested_alternative": "Broaden or remove filters to retrieve matching records." if requested_chart_type in chart_requests else None,
             "chronological": False,
+            "kpis": [],
         }
 
-    keys = list(records[0].keys())
-    numeric_cols = []
-    non_numeric_cols = []
-    for k in keys:
-        v = records[0].get(k)
-        if isinstance(v, (int, float)) and not isinstance(v, bool):
-            numeric_cols.append(k)
-        else:
-            try:
-                if v is not None and str(v).strip() != "":
-                    float(str(v).replace(",", ""))
-                    numeric_cols.append(k)
-                    continue
-            except (ValueError, TypeError):
-                pass
-            non_numeric_cols.append(k)
+    cls = _classify_result_shape(
+        sql=sql,
+        records=records,
+        question=question,
+        dimensions=dimensions,
+        schema_columns=schema_columns,
+    )
+    shape = cls["result_shape"]
+    label_col = cls["label_col"]
+    value_col = cls["value_col"]
+    is_temporal = cls["is_temporal"]
+    kpis = cls["kpis"]
 
-    label_col = non_numeric_cols[0] if non_numeric_cols else (keys[0] if keys else "")
-    value_col = next((c for c in numeric_cols if c != label_col), numeric_cols[0] if numeric_cols else "")
-
-    # Detect DOB misuse in SQL or label column
+    # Detect DOB misuse in SQL or dimension/label column
     uses_dob = _is_birth_date_col(label_col) or any(_is_birth_date_col(d) for d in dimensions)
     if not uses_dob and sql:
         for bkw in BIRTH_DATE_KEYWORDS:
@@ -910,60 +1307,102 @@ def validate_and_build_visualization_plan(
             "Use a bar chart grouped by a categorical business dimension instead of a birth date."
         )
         return {
+            "result_shape": "tabular",
+            "presentation_mode": "table",
             "chart_type": "table",
             "recommended_tab": "table",
             "is_suitable": False,
             "unsuitable_reason": f"Birth date column ('{label_col}') represents a static personal attribute rather than a business event, so it is unsuitable for trend visualization.",
             "suggested_alternative": alt,
-            "x_key": label_col,
-            "y_key": value_col,
+            "x_key": None,
+            "y_key": None,
+            "label_key": label_col or None,
+            "value_key": value_col or None,
             "chronological": False,
+            "kpis": [],
         }
 
     # Explicit table request
     if requested_chart_type == "table":
         return {
+            "result_shape": shape,
+            "presentation_mode": "table",
             "chart_type": "table",
             "recommended_tab": "table",
             "is_suitable": True,
             "unsuitable_reason": None,
             "suggested_alternative": None,
-            "x_key": label_col,
-            "y_key": value_col,
-            "chronological": False,
+            "x_key": value_col if shape == "top_n" else (label_col or None),
+            "y_key": label_col if shape == "top_n" else (value_col or None),
+            "label_key": label_col or None,
+            "value_key": value_col or None,
+            "chronological": is_temporal,
+            "kpis": kpis,
         }
 
-    # Explicit chart request validation
-    if requested_chart_type in ("bar", "line", "pie"):
-        if len(records) < 2 and len(dimensions) == 0:
-            return {
-                "chart_type": "table",
-                "recommended_tab": "table",
-                "is_suitable": False,
-                "unsuitable_reason": "A single scalar summary metric cannot be meaningfully plotted as a chart.",
-                "suggested_alternative": "Break down the metric by a category or time period (for example, 'Show it month-wise' or 'Show the same by category') before charting.",
-                "x_key": label_col,
-                "y_key": value_col,
-                "chronological": False,
-            }
+    # Case A & B: Scalar KPI or Multi-Metric KPI -> NEVER build a bar/line/pie chart!
+    if shape in ("scalar_kpi", "multi_kpi"):
+        unsuitable_msg = (
+            "A single scalar summary metric cannot be meaningfully plotted as a chart."
+            if shape == "scalar_kpi" else
+            "Single-row multi-metric summaries are best presented as KPI cards rather than an axis chart."
+        )
+        return {
+            "result_shape": shape,
+            "presentation_mode": "kpi",
+            "chart_type": "kpi",
+            "recommended_tab": "kpi",
+            "is_suitable": False,
+            "unsuitable_reason": unsuitable_msg,
+            "suggested_alternative": "Break down the metric by a category or time period (for example, 'Show it month-wise' or 'Show the same by category') before charting.",
+            "x_key": None,
+            "y_key": None,
+            "label_key": label_col or None,
+            "value_key": value_col or None,
+            "chronological": False,
+            "kpis": kpis,
+            "title": kpis[0]["label"] if len(kpis) == 1 else "Key Metrics Summary",
+        }
 
+    # Case F: Unsuitable tabular results -> NEVER auto-chart; reject explicit chart requests cleanly
+    if shape == "tabular":
         if not value_col:
-            return {
-                "chart_type": "table",
-                "recommended_tab": "table",
-                "is_suitable": False,
-                "unsuitable_reason": "The current query results do not include a numeric metric column required for charting.",
-                "suggested_alternative": "Aggregate a numeric column or count records by a grouping dimension first.",
-                "x_key": label_col,
-                "y_key": "",
-                "chronological": False,
-            }
+            reason = "The current query results do not include a numeric metric column required for charting."
+            alt = "Aggregate a numeric column or count records by a grouping dimension first."
+        elif cls["is_temporal"] and cls["valid_time_points"] < 2:
+            reason = "At least two valid, distinct time periods are required to render a time-series chart."
+            alt = "Broaden the date range so multiple chronological periods are returned."
+        else:
+            reason = "These ungrouped tabular records are best inspected in Table View rather than an aggregate chart."
+            alt = "Summarize or group the records by a category or time period before visualizing as a chart."
 
-        is_temporal = _is_temporal_label_name(label_col, sql=sql)
+        return {
+            "result_shape": "tabular",
+            "presentation_mode": "table",
+            "chart_type": "table",
+            "recommended_tab": "table",
+            "is_suitable": False,
+            "unsuitable_reason": reason if requested_chart_type in chart_requests else None,
+            "suggested_alternative": alt if requested_chart_type in chart_requests else None,
+            "x_key": None,
+            "y_key": None,
+            "label_key": label_col or None,
+            "value_key": value_col or None,
+            "chronological": False,
+            "kpis": [],
+        }
 
+    # Chartable shapes: time_series, top_n, categorical_grouped
+    lbl_title = _humanize_column_label(label_col)
+    val_title = _humanize_column_label(value_col)
+
+    # Explicit chart request validation on chartable shapes
+    if requested_chart_type in chart_requests:
         if requested_chart_type == "line":
-            if not is_temporal:
+            if not is_temporal or cls["valid_time_points"] < 2 or cls["has_duplicate_dates"]:
                 return {
+                    "result_shape": shape,
+                    "presentation_mode": "chart",
                     "chart_type": "bar",
                     "recommended_tab": "table",
                     "is_suitable": False,
@@ -971,9 +1410,17 @@ def validate_and_build_visualization_plan(
                     "suggested_alternative": "A bar chart is recommended for comparing unordered categories.",
                     "x_key": label_col,
                     "y_key": value_col,
+                    "label_key": label_col,
+                    "value_key": value_col,
+                    "x_label": lbl_title,
+                    "y_label": val_title,
+                    "title": f"{val_title} by {lbl_title}",
                     "chronological": False,
+                    "kpis": [],
                 }
             return {
+                "result_shape": "time_series",
+                "presentation_mode": "chart",
                 "chart_type": "line",
                 "recommended_tab": "chart",
                 "is_suitable": True,
@@ -981,7 +1428,14 @@ def validate_and_build_visualization_plan(
                 "suggested_alternative": None,
                 "x_key": label_col,
                 "y_key": value_col,
+                "label_key": label_col,
+                "value_key": value_col,
+                "x_label": lbl_title,
+                "y_label": val_title,
+                "title": f"{val_title} Over Time ({lbl_title})",
                 "chronological": True,
+                "sort_direction": "asc",
+                "kpis": [],
             }
 
         if requested_chart_type == "pie":
@@ -1000,6 +1454,8 @@ def validate_and_build_visualization_plan(
                     f"A pie chart is hard to read with {len(records)} categories."
                 )
                 return {
+                    "result_shape": shape,
+                    "presentation_mode": "chart",
                     "chart_type": "bar",
                     "recommended_tab": "table",
                     "is_suitable": False,
@@ -1007,9 +1463,17 @@ def validate_and_build_visualization_plan(
                     "suggested_alternative": "A bar chart is recommended for clear comparison across many categories or negative values.",
                     "x_key": label_col,
                     "y_key": value_col,
+                    "label_key": label_col,
+                    "value_key": value_col,
+                    "x_label": lbl_title,
+                    "y_label": val_title,
+                    "title": f"{val_title} by {lbl_title}",
                     "chronological": False,
+                    "kpis": [],
                 }
             return {
+                "result_shape": shape,
+                "presentation_mode": "chart",
                 "chart_type": "pie",
                 "recommended_tab": "chart",
                 "is_suitable": True,
@@ -1017,11 +1481,41 @@ def validate_and_build_visualization_plan(
                 "suggested_alternative": None,
                 "x_key": label_col,
                 "y_key": value_col,
+                "label_key": label_col,
+                "value_key": value_col,
+                "x_label": lbl_title,
+                "y_label": val_title,
+                "title": f"{val_title} Share by {lbl_title}",
                 "chronological": False,
+                "kpis": [],
             }
 
-        # Bar chart
+        if requested_chart_type == "horizontal_bar":
+            return {
+                "result_shape": shape,
+                "presentation_mode": "chart",
+                "chart_type": "horizontal_bar",
+                "recommended_tab": "chart",
+                "is_suitable": True,
+                "unsuitable_reason": None,
+                "suggested_alternative": None,
+                "x_key": value_col,
+                "y_key": label_col,
+                "label_key": label_col,
+                "value_key": value_col,
+                "x_label": val_title,
+                "y_label": lbl_title,
+                "title": f"{val_title} by {lbl_title}",
+                "chronological": False,
+                "sort_direction": cls.get("sort_direction", "desc"),
+                "max_display_items": 12,
+                "kpis": [],
+            }
+
+        # Explicit Bar chart
         return {
+            "result_shape": shape,
+            "presentation_mode": "chart",
             "chart_type": "bar",
             "recommended_tab": "chart",
             "is_suitable": True,
@@ -1029,32 +1523,103 @@ def validate_and_build_visualization_plan(
             "suggested_alternative": None,
             "x_key": label_col,
             "y_key": value_col,
+            "label_key": label_col,
+            "value_key": value_col,
+            "x_label": lbl_title,
+            "y_label": val_title,
+            "title": f"{val_title} by {lbl_title}",
             "chronological": is_temporal,
+            "max_display_items": 12 if len(records) > 12 else None,
+            "kpis": [],
         }
 
-    # Automatic chart recommendation when no specific chart was requested
-    if len(records) >= 2 and value_col and (dimensions or (sql and "group by" in sql.lower())):
-        is_temporal = _is_temporal_label_name(label_col, sql=sql)
+    # Automatic Intelligent Chart Selection (when no explicit chart type was requested)
+    # Case D: Valid multi-point Time Series -> Line chart
+    if shape == "time_series":
         return {
-            "chart_type": "line" if is_temporal else "bar",
-            "recommended_tab": "chart" if is_temporal else "table",
+            "result_shape": "time_series",
+            "presentation_mode": "chart",
+            "chart_type": "line",
+            "recommended_tab": "chart",
             "is_suitable": True,
             "unsuitable_reason": None,
             "suggested_alternative": None,
             "x_key": label_col,
             "y_key": value_col,
-            "chronological": is_temporal,
+            "label_key": label_col,
+            "value_key": value_col,
+            "x_label": lbl_title,
+            "y_label": val_title,
+            "title": f"{val_title} Over Time ({lbl_title})",
+            "chronological": True,
+            "sort_direction": "asc",
+            "kpis": [],
+        }
+
+    # Case E: Top-N / Bottom-N ranked comparison -> Horizontal Bar chart (category on Y, measure on X)
+    if shape == "top_n":
+        return {
+            "result_shape": "top_n",
+            "presentation_mode": "chart",
+            "chart_type": "horizontal_bar",
+            "recommended_tab": "chart",
+            "is_suitable": True,
+            "unsuitable_reason": None,
+            "suggested_alternative": None,
+            "x_key": value_col,
+            "y_key": label_col,
+            "label_key": label_col,
+            "value_key": value_col,
+            "x_label": val_title,
+            "y_label": lbl_title,
+            "title": f"Top {len(records)} {lbl_title} by {val_title}" if cls.get("sort_direction", "desc") == "desc" else f"Bottom {len(records)} {lbl_title} by {val_title}",
+            "chronological": False,
+            "sort_direction": cls.get("sort_direction", "desc"),
+            "max_display_items": 12,
+            "kpis": [],
+        }
+
+    # Case C: Categorical grouped results -> Bar chart by default; Horizontal bar for many categories (> 10)
+    many_categories = len(records) > 10
+    if many_categories:
+        return {
+            "result_shape": "categorical_grouped",
+            "presentation_mode": "chart",
+            "chart_type": "horizontal_bar",
+            "recommended_tab": "chart",
+            "is_suitable": True,
+            "unsuitable_reason": None,
+            "suggested_alternative": None,
+            "x_key": value_col,
+            "y_key": label_col,
+            "label_key": label_col,
+            "value_key": value_col,
+            "x_label": val_title,
+            "y_label": lbl_title,
+            "title": f"{val_title} by {lbl_title}",
+            "chronological": False,
+            "sort_direction": "desc",
+            "max_display_items": 12,
+            "kpis": [],
         }
 
     return {
+        "result_shape": "categorical_grouped",
+        "presentation_mode": "chart",
         "chart_type": "bar",
-        "recommended_tab": "table",
+        "recommended_tab": "chart",
         "is_suitable": True,
         "unsuitable_reason": None,
         "suggested_alternative": None,
         "x_key": label_col,
         "y_key": value_col,
+        "label_key": label_col,
+        "value_key": value_col,
+        "x_label": lbl_title,
+        "y_label": val_title,
+        "title": f"{val_title} by {lbl_title}",
         "chronological": False,
+        "kpis": [],
     }
 
 
@@ -1080,6 +1645,8 @@ def _extract_top_n(q_lower: str) -> Tuple[Optional[int], Optional[str]]:
 
 
 def _detect_requested_chart_type(q_lower: str) -> Optional[str]:
+    if re.search(r"\bhorizontal\s+bar(\s*(chart|graph|plot))?\b", q_lower):
+        return "horizontal_bar"
     if re.search(r"\b(line\s*(chart|graph|plot)|trend\s*(line|chart|graph))\b", q_lower):
         return "line"
     if re.search(r"\b(bar\s*(chart|graph|plot)|column\s*(chart|graph))\b", q_lower):
@@ -1454,7 +2021,12 @@ def resolve_conversational_request(
 
     # 2. If NO prior context exists in this conversation
     if not ctx or not ctx.previous_sql:
-        if _has_followup_markers(q_lower) and not _is_explicitly_independent(q_lower):
+        needs_prior_ctx = signals["has_anaphora"] or (
+            _has_followup_markers(q_lower)
+            and not signals["has_explicit_metric"]
+            and not _is_explicitly_independent(q_lower)
+        )
+        if needs_prior_ctx:
             dbg = _log_context_resolution_debug(
                 classification="FOLLOW_UP",
                 previous_intent=None,

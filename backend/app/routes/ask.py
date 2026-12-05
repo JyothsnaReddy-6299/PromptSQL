@@ -231,11 +231,11 @@ def ask_question(
                 "conversation_id": conversation_id,
                 "is_followup": True,
                 "resolved_question": conv_resolved.resolved_question,
-                "visualization": {
-                    "chart_type": "bar",
-                    "recommended_tab": "table",
-                    "is_suitable": True,
-                },
+                "visualization": validate_and_build_visualization_plan(
+                    sql=prev_cmp["previous_sql"],
+                    records=prev_cmp["records"],
+                    question=sanitized_question,
+                ),
             }
 
     # Dynamic Schema Discovery, Relationship Inference & Query Context Resolution
@@ -417,6 +417,7 @@ def ask_question(
             requested_chart_type=conv_resolved.requested_chart_type,
             dimensions=preserved_dims,
             schema_columns=schema_cols,
+            question=sanitized_question,
         )
 
         # -----------------------------------------
