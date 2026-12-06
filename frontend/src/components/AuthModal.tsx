@@ -2,6 +2,7 @@ import React, { useState, useEffect } from "react";
 import { createPortal } from "react-dom";
 import { X, Lock, User, ArrowRight, Loader2, AlertCircle, CheckCircle2 } from "lucide-react";
 import { login, signup, resetPassword } from "../services/api";
+import { PromptSQLLogo } from "./PromptSQLLogo";
 
 interface AuthModalProps {
   isOpen: boolean;
@@ -159,10 +160,7 @@ export default function AuthModal({
         {/* Brand Header styled in exact PromptSQL logo style */}
         <div className="flex flex-col items-center mb-4 text-center">
           <div className="mb-1.5">
-            <span className="font-black italic tracking-tighter text-xl sm:text-2xl select-none">
-              <span className="text-[#152430]">Prompt</span>
-              <span className="text-[#0DA4AA]">SQL</span>
-            </span>
+            <PromptSQLLogo theme="light" symbolSize={34} wordmarkClassName="text-xl sm:text-2xl" />
           </div>
           <h2 className="text-lg font-bold text-[#241C20] tracking-tight">
             {mode === "login" ? "Sign In" : mode === "signup" ? "Create an account" : "Reset Password"}

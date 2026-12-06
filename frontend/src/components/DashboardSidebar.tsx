@@ -16,6 +16,7 @@ import {
 import { useNavigate } from "react-router-dom";
 import { useState, useEffect, useRef } from "react";
 import { getDatasets, setActiveDataset, deleteDataset } from "../services/api";
+import { PromptSQLSymbol } from "./PromptSQLLogo";
 
 interface Props {
   activeSection?: string;
@@ -163,21 +164,24 @@ export default function DashboardSidebar({
         <div className="flex items-center px-4 py-4 h-16 shrink-0 overflow-hidden">
           <div
             onClick={() => navigate("/")}
-            className="w-8 h-8 bg-[#76ABAE] rounded-lg flex items-center justify-center cursor-pointer hover:shadow-lg hover:shadow-[#76ABAE]/30 transition-all shrink-0 border border-[#76ABAE]/40"
+            aria-label="PromptSQL Home"
+            className="w-8 h-8 flex items-center justify-center cursor-pointer transition-transform duration-200 hover:scale-105 shrink-0"
           >
-            <Database size={16} className="text-[#303841]" />
+            <PromptSQLSymbol size={32} />
           </div>
           <div
             onClick={() => navigate("/")}
             className={`cursor-pointer whitespace-nowrap overflow-hidden transition-all duration-300 ease-in-out ${
-              collapsed ? "max-w-0 opacity-0 ml-0 pointer-events-none" : "max-w-xs opacity-100 ml-3"
+              collapsed ? "max-w-0 opacity-0 ml-0 pointer-events-none" : "max-w-xs opacity-100 ml-2.5"
             }`}
           >
-            <div className="font-black italic tracking-tighter text-base select-none">
-              <span className="text-white">Prompt</span>
+            <div
+              className="font-serif font-medium tracking-normal text-lg leading-none select-none"
+              style={{ fontFamily: 'Georgia, Cambria, "Times New Roman", Times, serif' }}
+            >
+              <span className="text-[#FFFDFC]">Prompt</span>
               <span className="text-[#0DA4AA]">SQL</span>
             </div>
-            <div className="text-[9px] text-[#76ABAE] font-semibold uppercase tracking-wider">Analytics Hub</div>
           </div>
         </div>
 

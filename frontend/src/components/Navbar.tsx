@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef } from "react";
 import { Menu, X, LogOut } from "lucide-react";
 import { useNavigate } from "react-router-dom";
+import { PromptSQLLogo } from "./PromptSQLLogo";
 
 interface NavbarProps {
   onStartQuery?: () => void;
@@ -109,15 +110,13 @@ export default function Navbar({ onStartQuery, onOpenAuth, authRefreshKey }: Nav
       }`}
     >
       <div className="max-w-6xl mx-auto flex items-center justify-between px-6 py-4 relative">
-        {/* Logo styled in exact PromptSQL brand image style */}
+        {/* Top-left brand symbol */}
         <div
           onClick={() => navigate("/")}
-          className="flex items-center cursor-pointer group z-10"
+          aria-label="PromptSQL Home"
+          className="flex items-center cursor-pointer group z-10 transition-transform duration-200 group-hover:scale-105"
         >
-          <span className="font-black italic tracking-tighter text-xl sm:text-2xl select-none">
-            <span className="text-[#152430]">Prompt</span>
-            <span className="text-[#0DA4AA]">SQL</span>
-          </span>
+          <PromptSQLLogo showWordmark={false} symbolSize={36} />
         </div>
 
         {/* Nav Links */}

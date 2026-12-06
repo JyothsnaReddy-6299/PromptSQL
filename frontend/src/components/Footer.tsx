@@ -1,4 +1,5 @@
 import { useNavigate } from "react-router-dom";
+import { PromptSQLLogo } from "./PromptSQLLogo";
 
 interface FooterProps {
   onStartQuery?: () => void;
@@ -36,10 +37,7 @@ export default function Footer({ onStartQuery }: FooterProps) {
               onClick={() => navigate("/")}
               className="flex items-center cursor-pointer group mb-4"
             >
-              <span className="font-black italic tracking-tighter text-xl sm:text-2xl select-none">
-                <span className="text-[#FFFDFC]">Prompt</span>
-                <span className="text-[#0DA4AA]">SQL</span>
-              </span>
+              <PromptSQLLogo theme="dark" symbolSize={34} wordmarkClassName="text-xl sm:text-2xl" />
             </div>
             <p className="text-sm text-[#E8DED3]/50 leading-relaxed max-w-xs mb-6">
               Natural language meets SQL intelligence. Query any dataset with plain English and get instant AI-powered insights.
