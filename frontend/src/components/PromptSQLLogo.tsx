@@ -99,7 +99,7 @@ export const PromptSQLLogo: React.FC<PromptSQLLogoProps> = ({
       <PromptSQLSymbol size={symbolSize} />
       {showWordmark && (
         <span
-          className={`font-serif font-medium tracking-normal leading-none ${wordmarkClassName}`}
+          className={`font-serif font-normal tracking-normal leading-none ${wordmarkClassName}`}
           style={{ fontFamily: 'Georgia, Cambria, "Times New Roman", Times, serif' }}
         >
           <span className={theme === "dark" ? "text-[#FFFDFC]" : "text-[#0F172A]"}>

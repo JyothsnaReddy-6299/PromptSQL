@@ -172,11 +172,11 @@ export default function DashboardSidebar({
           <div
             onClick={() => navigate("/")}
             className={`cursor-pointer whitespace-nowrap overflow-hidden transition-all duration-300 ease-in-out ${
-              collapsed ? "max-w-0 opacity-0 ml-0 pointer-events-none" : "max-w-xs opacity-100 ml-2.5"
+              collapsed ? "max-w-0 opacity-0 ml-0 pointer-events-none" : "max-w-xs opacity-100 ml-1.5"
             }`}
           >
             <div
-              className="font-serif font-medium tracking-normal text-lg leading-none select-none"
+              className="font-serif font-normal tracking-normal text-lg leading-none select-none"
               style={{ fontFamily: 'Georgia, Cambria, "Times New Roman", Times, serif' }}
             >
               <span className="text-[#FFFDFC]">Prompt</span>

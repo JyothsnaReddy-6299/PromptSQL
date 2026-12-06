@@ -110,13 +110,13 @@ export default function Navbar({ onStartQuery, onOpenAuth, authRefreshKey }: Nav
       }`}
     >
       <div className="max-w-6xl mx-auto flex items-center justify-between px-6 py-4 relative">
-        {/* Top-left brand symbol */}
+        {/* Top-left brand logo */}
         <div
           onClick={() => navigate("/")}
           aria-label="PromptSQL Home"
           className="flex items-center cursor-pointer group z-10 transition-transform duration-200 group-hover:scale-105"
         >
-          <PromptSQLLogo showWordmark={false} symbolSize={36} />
+          <PromptSQLLogo theme="light" symbolSize={36} wordmarkClassName="text-xl sm:text-2xl" />
         </div>
 
         {/* Nav Links */}
