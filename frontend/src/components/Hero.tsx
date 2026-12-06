@@ -86,8 +86,11 @@ export default function Hero({ onStartQuery }: HeroProps) {
       />
 
       <div className="relative z-10 max-w-5xl mx-auto px-6 text-center pt-10 pb-6">
-        {/* Main heading with Typewriter Design (scaled to balanced, comfortable font size) */}
-        <h1 className="text-3xl sm:text-4xl md:text-[46px] font-extrabold tracking-tight text-center leading-[1.18] md:leading-[1.2] mb-5 min-h-[105px] sm:min-h-[120px] md:min-h-[140px] flex flex-col justify-center">
+        {/* Main heading with Typewriter Design in Noto Serif */}
+        <h1
+          className="text-4xl sm:text-5xl md:text-[54px] font-bold tracking-tight text-center leading-[1.18] md:leading-[1.2] mb-5 min-h-[115px] sm:min-h-[135px] md:min-h-[155px] flex flex-col justify-center"
+          style={{ fontFamily: '"Noto Serif", Georgia, serif' }}
+        >
           <span className="block text-[#34434C]">
             {displayText1}
             {typingPhase === "line1" && (
