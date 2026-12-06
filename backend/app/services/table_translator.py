@@ -15,6 +15,7 @@ Enforces:
 7. Fail-closed rejection of unknown, ambiguous, or colliding identifiers.
 """
 
+import re
 from typing import Collection, Dict, List, Optional, Set, Tuple
 import sqlglot
 from sqlglot import exp
@@ -126,6 +127,136 @@ def build_friendly_to_physical_map(
         friendly_to_physical[norm] = phys_clean
 
     return friendly_to_physical, authorized_physical_set
+
+
+def resolve_logical_table_name(
+    physical_table_name: str,
+    authorized_tables: Optional[Collection[str]] = None,
+    user_id: Optional[str] = None,
+    *,
+    strict: bool = False,
+    fallback_label: str = "Unavailable Dataset",
+) -> str:
+    """
+    Authoritatively resolves a physical tenant table name to its logical/friendly display name
+    using the user's verified authorized dataset collection (`build_friendly_to_physical_map`),
+    never inferring logical names by blindly stripping suffixes on unmapped or foreign tables.
+
+    Distinguishes between:
+    - Valid authorized dataset -> exact logical name (case-preserved).
+    - Internal/system table -> raises TranslationSecurityError (strict) or returns '[internal_table]'.
+    - Foreign/unauthorized physical table -> raises TranslationSecurityError (strict) or returns fallback_label.
+    - Missing/unmapped table -> raises TableTranslationError (strict) or returns fallback_label.
+    """
+    if not physical_table_name or not isinstance(physical_table_name, str):
+        if strict:
+            raise TableTranslationError("Table name cannot be empty.")
+        return ""
+
+    phys_clean = physical_table_name.strip().strip("`")
+    if not phys_clean:
+        if strict:
+            raise TableTranslationError("Table name cannot be empty.")
+        return ""
+
+    if is_system_table(phys_clean):
+        if strict:
+            raise TranslationSecurityError(
+                "Access denied. Internal system tables cannot be presented as user datasets."
+            )
+        return "[internal_table]"
+
+    phys_lower = phys_clean.lower()
+    canonical_suffix: Optional[str] = None
+    if user_id is not None and str(user_id).strip():
+        uid_clean = str(user_id).strip().lower()
+        canonical_uid = uid_clean if uid_clean.startswith("usr_") else f"usr_{uid_clean}"
+        canonical_suffix = f"_{canonical_uid}"
+
+    # Reject foreign tenant suffixes explicitly before consulting or falling back
+    if "_usr_" in phys_lower:
+        if canonical_suffix and not phys_lower.endswith(canonical_suffix):
+            if strict:
+                raise TranslationSecurityError(
+                    "Access denied. Table belongs to another tenant or unauthorized namespace."
+                )
+            return fallback_label
+
+    if authorized_tables is not None:
+        # Never swallow security or ambiguity exceptions here
+        friendly_to_physical, _ = build_friendly_to_physical_map(
+            authorized_tables=authorized_tables,
+            user_id=user_id,
+        )
+        for norm_friendly, mapped_phys in friendly_to_physical.items():
+            if mapped_phys.lower() == phys_lower:
+                suffix_len = len(mapped_phys) - len(norm_friendly)
+                if suffix_len > 0 and len(phys_clean) > suffix_len:
+                    return phys_clean[:-suffix_len]
+                return norm_friendly
+
+        # Table was not present in the authoritative authorized dataset list
+        if strict:
+            raise TableTranslationError(
+                "Physical table could not be mapped to an authorized dataset."
+            )
+        return fallback_label
+
+    # Without an authorized dataset collection, refuse to guess by suffix stripping
+    if strict:
+        raise TableTranslationError(
+            "Authoritative dataset collection is required for strict table resolution."
+        )
+    return fallback_label if "_usr_" in phys_lower else phys_clean
+
+
+def sanitize_physical_table_references(
+    text: Optional[str],
+    physical_table_name: Optional[str] = None,
+    logical_table_name: Optional[str] = None,
+    authorized_tables: Optional[Collection[str]] = None,
+    user_id: Optional[str] = None,
+    unknown_placeholder: str = "[dataset]",
+) -> Optional[str]:
+    """
+    Replaces internal physical tenant table identifiers in user-facing messages/warnings/errors/SQL
+    with their corresponding resolved logical table names from authorized mappings, and masks any
+    remaining unknown/foreign `_usr_<id>` physical identifiers so tenant suffixes are never exposed.
+    """
+    if not text or not isinstance(text, str):
+        return text
+
+    replacements: Dict[str, str] = {}
+    if physical_table_name and logical_table_name:
+        p_clean = physical_table_name.strip().strip("`")
+        l_clean = logical_table_name.strip().strip("`")
+        if p_clean and l_clean and p_clean != l_clean and "_usr_" not in l_clean.lower():
+            replacements[p_clean] = l_clean
+
+    if authorized_tables:
+        friendly_to_physical, _ = build_friendly_to_physical_map(
+            authorized_tables=authorized_tables,
+            user_id=user_id,
+        )
+        for norm_friendly, mapped_phys in friendly_to_physical.items():
+            suffix_len = len(mapped_phys) - len(norm_friendly)
+            logical_exact = mapped_phys[:-suffix_len] if suffix_len > 0 and len(mapped_phys) > suffix_len else norm_friendly
+            if mapped_phys != logical_exact:
+                replacements[mapped_phys] = logical_exact
+
+    sanitized = text
+    # 1. Replace known authorized physical identifiers longest-first using authoritative mappings
+    if replacements:
+        for phys in sorted(replacements.keys(), key=len, reverse=True):
+            logical = replacements[phys]
+            pattern = rf"(?<![a-zA-Z0-9_]){re.escape(phys)}(?![a-zA-Z0-9_])"
+            sanitized = re.sub(pattern, lambda _m, repl=logical: repl, sanitized, flags=re.IGNORECASE)
+
+    # 2. Mask any remaining unknown/deleted/foreign tenant physical identifiers (`<name>_usr_<id>`)
+    unknown_phys_pattern = r"(?<![a-zA-Z0-9_])[a-zA-Z0-9_\(\)-]+_usr_[a-zA-Z0-9_]+(?![a-zA-Z0-9_])"
+    sanitized = re.sub(unknown_phys_pattern, unknown_placeholder, sanitized, flags=re.IGNORECASE)
+
+    return sanitized
 
 
 # =====================================================================

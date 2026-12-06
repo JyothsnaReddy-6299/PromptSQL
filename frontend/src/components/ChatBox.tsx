@@ -263,7 +263,7 @@ export default function ChatBox({ messages, setMessages, question, setQuestion, 
             warning: modCheck.warning,
             requires_confirmation: true,
             table_name: modCheck.table_name,
-            target_dataset: modCheck.target_dataset || modCheck.table_name,
+            target_dataset: modCheck.target_dataset || "Active Dataset",
             confirmation_token: modCheck.confirmation_token,
             estimated_rows: modCheck.estimated_rows,
             expires_at: modCheck.expires_at,
@@ -759,11 +759,11 @@ export default function ChatBox({ messages, setMessages, question, setQuestion, 
                               <span className="text-xs text-amber-950 font-bold">
                                 {msg.is_bulk_insert 
                                   ? `${msg.preview_records?.length || 0} record(s) ready for insertion` 
-                                  : (msg.target_dataset || msg.table_name)}
+                                  : (msg.target_dataset || "Active Dataset")}
                               </span>
                             </div>
                             <div className="text-[11px] text-amber-900 font-mono">
-                              Target Table: <strong className="text-amber-950">{msg.target_dataset || msg.table_name}</strong>
+                              Target Table: <strong className="text-amber-950">{msg.target_dataset || "Active Dataset"}</strong>
                             </div>
                           </div>
 

@@ -17,7 +17,11 @@ from app.services.modification_validator import validate_modification_sql
 from app.services.impact_estimator import estimate_affected_rows
 from app.services.impact_explainer import explain_impact
 from app.services.modification_executor import execute_modification
-from app.services.table_translator import translate_modification_tables
+from app.services.table_translator import (
+    translate_modification_tables,
+    resolve_logical_table_name,
+    sanitize_physical_table_references,
+)
 from app.services.auth_service import get_current_user_id
 from app.services.dataset_guard import (
     resolve_and_authorize_dataset,
@@ -230,7 +234,14 @@ def ask_modification(
 
     user_datasets = get_user_datasets(user_id)
 
-    # 2. Contextual Target Table Resolution
+    # 2. Contextual Target Table Resolution (strictly validate supplied X-Table-Name header first)
+    verified_active_header: Optional[str] = None
+    if x_table_name and x_table_name.strip():
+        verified_active_header = resolve_and_authorize_dataset(
+            user_id=user_id,
+            requested_table_name=x_table_name
+        )
+
     from app.services.bulk_record_parser import (
         resolve_target_table_from_prompt,
         parse_and_validate_records_for_insert
@@ -240,7 +251,7 @@ def ask_modification(
         question=payload.question,
         user_id=user_id,
         user_datasets=user_datasets,
-        current_active_table=x_table_name
+        current_active_table=verified_active_header
     )
 
     if err_type == "cross_tenant_denied":
@@ -249,24 +260,31 @@ def ask_modification(
             detail="Access denied. You do not have permission to access another user's dataset."
         )
 
-    if err_type == "ambiguous" and len(options or []) > 1 and not x_table_name:
+    if err_type == "ambiguous" and len(options or []) > 1:
         return {
             "success": True,
             "needs_clarification": True,
             "requires_confirmation": False,
-            "message": f"Multiple potential target tables found ({', '.join(options)}). Please specify which table to insert records into.",
+            "message": f"Multiple potential target tables found ({', '.join(options)}). Please specify which table you want to modify.",
             "clarification_options": options
         }
 
     if candidate_table:
         table_name = candidate_table
+    elif verified_active_header:
+        table_name = verified_active_header
     else:
         table_name = resolve_and_authorize_dataset(
             user_id=user_id,
             requested_table_name=x_table_name
         )
 
-    friendly_name = table_name.split(f"_usr_{user_id.split('_')[-1]}")[0] if f"_usr_{user_id.split('_')[-1]}" in table_name else table_name
+    friendly_name = resolve_logical_table_name(
+        table_name,
+        authorized_tables=user_datasets,
+        user_id=user_id,
+        strict=True,
+    )
 
     # 3. Generate physical SQL and structured preview
     is_bulk_insert = False
@@ -282,9 +300,16 @@ def ask_modification(
             friendly_name=friendly_name
         )
         if not bulk_res.get("success", False):
+            err_msg = sanitize_physical_table_references(
+                bulk_res.get("error", "Failed to parse records for insertion."),
+                physical_table_name=table_name,
+                logical_table_name=friendly_name,
+                authorized_tables=user_datasets,
+                user_id=user_id,
+            )
             return {
                 "success": False,
-                "error": bulk_res.get("error", "Failed to parse records for insertion."),
+                "error": err_msg,
                 "requires_confirmation": False,
                 "invalid_records": bulk_res.get("invalid_records", [])
             }
@@ -304,6 +329,13 @@ def ask_modification(
             sql = generate_modification_sql(payload.question, table_name, intent)
         except Exception as e:
             safe_msg = sanitize_error_message(str(e))
+            safe_msg = sanitize_physical_table_references(
+                safe_msg,
+                physical_table_name=table_name,
+                logical_table_name=friendly_name,
+                authorized_tables=user_datasets,
+                user_id=user_id,
+            )
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail=f"Failed generating SQL for modification: {safe_msg}"
@@ -322,21 +354,58 @@ def ask_modification(
         est_rows = est_result["estimated_rows"]
         is_reliable = est_result["reliable"]
 
-        # Generate natural language impact explanation
-        impact_text = explain_impact(physical_sql, table_name, intent, est_rows)
+        # Generate natural language impact explanation using ONLY the logical SQL & logical table name
+        impact_text = explain_impact(
+            sql=sql,
+            table_name=friendly_name,
+            intent=intent,
+            estimated_rows=est_rows,
+            physical_table_name=table_name,
+            authorized_tables=user_datasets,
+            user_id=user_id,
+        )
         if not is_reliable:
             impact_text = "Impact could not be estimated reliably. " + impact_text
 
-    # 4. Strict AST Validation
+    impact_text = sanitize_physical_table_references(
+        impact_text,
+        physical_table_name=table_name,
+        logical_table_name=friendly_name,
+        authorized_tables=user_datasets,
+        user_id=user_id,
+    ) or impact_text
+
+    # 4. Strict AST Validation (physical SQL validated internally; warnings/errors use logical table name)
     verify_all_referenced_tables(physical_sql, user_id, user_datasets)
-    validation = validate_modification_sql(physical_sql, table_name, intent, user_datasets)
+    validation = validate_modification_sql(
+        physical_sql,
+        table_name,
+        intent,
+        user_datasets,
+        display_table_name=friendly_name,
+    )
 
     if not validation["valid"]:
+        safe_err = sanitize_physical_table_references(
+            validation["error"],
+            physical_table_name=table_name,
+            logical_table_name=friendly_name,
+            authorized_tables=user_datasets,
+            user_id=user_id,
+        )
         return {
             "success": False,
-            "error": validation["error"],
+            "error": safe_err,
             "requires_confirmation": False
         }
+
+    safe_warning = sanitize_physical_table_references(
+        validation["warning"],
+        physical_table_name=table_name,
+        logical_table_name=friendly_name,
+        authorized_tables=user_datasets,
+        user_id=user_id,
+    )
 
     # 5. Execution Policy: separate DML vs DDL
     is_ddl = intent.upper() in ["ALTER", "DROP", "TRUNCATE", "CREATE"]
@@ -357,7 +426,7 @@ def ask_modification(
         sql_to_execute=physical_sql,
         estimated_rows=est_rows,
         impact_explanation=impact_text,
-        warning=validation["warning"],
+        warning=safe_warning,
         status="PENDING",
         created_at=created_at,
         expires_at=expires_at
@@ -365,15 +434,23 @@ def ask_modification(
     db.add(pending_record)
     db.commit()
 
+    display_sql = sanitize_physical_table_references(
+        sql,
+        physical_table_name=table_name,
+        logical_table_name=friendly_name,
+        authorized_tables=user_datasets,
+        user_id=user_id,
+    ) or sql
+
     return {
         "success": True,
         "intent": intent,
         "policy": policy,
-        "sql": sql,
+        "sql": display_sql,
         "table_name": table_name,
         "target_dataset": friendly_name,
         "requires_confirmation": True,
-        "warning": validation["warning"],
+        "warning": safe_warning,
         "impact_explanation": impact_text,
         "estimated_rows": est_rows,
         "reliable_estimate": is_reliable,
@@ -576,17 +653,35 @@ def execute_modification_query(
     physical_sql = pending.sql_to_execute
     intent = pending.intent
     user_datasets = get_user_datasets(user_id)
+    friendly_name = resolve_logical_table_name(
+        table_name,
+        authorized_tables=user_datasets,
+        user_id=user_id,
+    )
 
     # 7. Re-verify table ownership and re-validate SQL immediately before execution
     try:
         resolve_and_authorize_dataset(user_id=user_id, requested_table_name=table_name)
         verify_all_referenced_tables(physical_sql, user_id, user_datasets)
-        validation = validate_modification_sql(physical_sql, table_name, intent, user_datasets)
+        validation = validate_modification_sql(
+            physical_sql,
+            table_name,
+            intent,
+            user_datasets,
+            display_table_name=friendly_name,
+        )
         if not validation["valid"]:
+            safe_err = sanitize_physical_table_references(
+                validation["error"],
+                physical_table_name=table_name,
+                logical_table_name=friendly_name,
+                authorized_tables=user_datasets,
+                user_id=user_id,
+            )
             pending.status = "FAILED"
-            pending.status_message = validation["error"]
+            pending.status_message = safe_err
             db.commit()
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=validation["error"])
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=safe_err)
     except HTTPException:
         pending.status = "FAILED"
         pending.status_message = "Re-validation failed prior to execution."
@@ -595,7 +690,12 @@ def execute_modification_query(
 
     # 8. Execute query with separate DML vs DDL execution policies
     try:
-        result = execute_modification(physical_sql, table_name, intent)
+        result = execute_modification(
+            physical_sql,
+            table_name,
+            intent,
+            friendly_name=friendly_name,
+        )
     except Exception as unexpected_err:
         # Unexpected infrastructure crash during execution -> outcome UNKNOWN
         pending.status = "UNKNOWN"
@@ -621,6 +721,14 @@ def execute_modification_query(
         )
 
     # 9. Update state & save audit / history records
+    logical_sql = sanitize_physical_table_references(
+        physical_sql,
+        physical_table_name=table_name,
+        logical_table_name=friendly_name,
+        authorized_tables=user_datasets,
+        user_id=user_id,
+    ) or physical_sql
+
     if result["success"]:
         # If dataset was permanently dropped, clear active dataset state for this user
         if intent == "DROP":
@@ -642,7 +750,7 @@ def execute_modification_query(
         except Exception as e:
             bookkeeping_err = f"Failed updating pending status: {e}"
 
-        # Save to Audit Log
+        # Save to Audit Log (internal physical table_name & physical_sql preserved)
         try:
             db_log = AuditLog(
                 user_id=user_id,
@@ -656,45 +764,66 @@ def execute_modification_query(
             db.add(db_log)
             db.commit()
         except Exception as audit_err:
-            print("Audit logging error:", audit_err)
+            print("Audit logging error:", sanitize_error_message(str(audit_err)))
             bookkeeping_err = (bookkeeping_err or "") + f" Audit log error: {audit_err}"
 
-        # Save to Query History
+        # Extract internal undo SQL before stripping it from client payload
+        internal_undo_sql = result.pop("undo_sql", None)
+
+        # Save to Query History (user-facing generated_sql stored cleanly as logical SQL; internal undo_sql preserved)
         try:
             db_history = QueryHistory(
                 user_id=user_id,
                 table_name=table_name,
                 question=pending.question,
-                generated_sql=physical_sql,
+                generated_sql=logical_sql,
                 summary=result["message"],
                 result_count=result["rows_affected"],
                 result_json=json.dumps(sanitize_for_json(result.get("records", []))),
-                undo_sql=result.get("undo_sql")
+                undo_sql=internal_undo_sql
             )
             db.add(db_history)
             db.commit()
             db.refresh(db_history)
             result["history_id"] = db_history.id
         except Exception as history_err:
-            print("Failed logging modification query to history:", history_err)
+            print("Failed logging modification query to history:", sanitize_error_message(str(history_err)))
             bookkeeping_err = (bookkeeping_err or "") + f" Query history error: {history_err}"
 
         if bookkeeping_err:
+            safe_bookkeeping_err = sanitize_physical_table_references(
+                sanitize_error_message(bookkeeping_err),
+                physical_table_name=table_name,
+                logical_table_name=friendly_name,
+                authorized_tables=user_datasets,
+                user_id=user_id,
+            ) or sanitize_error_message(bookkeeping_err)
             try:
                 db.rollback()
                 db.query(PendingModification).filter(PendingModification.id == pending.id).update({
                     "status": "BOOKKEEPING_FAILED",
-                    "status_message": bookkeeping_err,
+                    "status_message": safe_bookkeeping_err,
                     "actual_rows_affected": result["rows_affected"],
                     "executed_at": get_ist_time()
                 })
                 db.commit()
             except Exception as update_err:
-                print("Failed updating status to BOOKKEEPING_FAILED:", update_err)
+                print("Failed updating status to BOOKKEEPING_FAILED:", sanitize_error_message(str(update_err)))
             result["bookkeeping_status"] = "BOOKKEEPING_FAILED"
-            result["warning"] = "SQL executed and committed successfully, but post-execution bookkeeping encountered an error: " + bookkeeping_err
+            result["warning"] = "SQL executed and committed successfully, but post-execution bookkeeping encountered an error: " + safe_bookkeeping_err
         else:
             result["bookkeeping_status"] = "COMPLETED"
+
+        # Ensure presentation fields returned to client contain only logical SQL/names
+        result["sql"] = logical_sql
+        result["target_dataset"] = friendly_name
+        result["message"] = sanitize_physical_table_references(
+            result.get("message"),
+            physical_table_name=table_name,
+            logical_table_name=friendly_name,
+            authorized_tables=user_datasets,
+            user_id=user_id,
+        )
 
         try:
             from app.services.data_discovery_service import invalidate_insights_cache
@@ -704,12 +833,20 @@ def execute_modification_query(
 
         return result
     else:
+        raw_err = result.get("error")
+        safe_user_err = sanitize_physical_table_references(
+            sanitize_error_message(raw_err),
+            physical_table_name=table_name,
+            logical_table_name=friendly_name,
+            authorized_tables=user_datasets,
+            user_id=user_id,
+        )
         pending.status = "FAILED"
-        pending.status_message = result.get("error")
+        pending.status_message = safe_user_err
         pending.actual_rows_affected = 0
         db.commit()
 
-        # Log failed attempt in Audit Log
+        # Log failed attempt in Audit Log (internal physical table/SQL preserved)
         try:
             db_log = AuditLog(
                 user_id=user_id,
@@ -718,13 +855,24 @@ def execute_modification_query(
                 generated_sql=physical_sql,
                 rows_affected=0,
                 status="FAILURE",
-                error_message=result.get("error")
+                error_message=raw_err
             )
             db.add(db_log)
             db.commit()
         except Exception as audit_err:
-            print("Audit logging error on failure:", audit_err)
+            print("Audit logging error on failure:", sanitize_error_message(str(audit_err)))
 
+        result.pop("undo_sql", None)
+        result["sql"] = logical_sql
+        result["target_dataset"] = friendly_name
+        result["error"] = safe_user_err
+        result["message"] = sanitize_physical_table_references(
+            result.get("message"),
+            physical_table_name=table_name,
+            logical_table_name=friendly_name,
+            authorized_tables=user_datasets,
+            user_id=user_id,
+        )
         return result
 
 

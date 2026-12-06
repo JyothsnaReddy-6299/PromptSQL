@@ -14,6 +14,10 @@ from app.services.dataset_guard import (
     verify_all_referenced_tables,
     is_system_table
 )
+from app.services.table_translator import (
+    resolve_logical_table_name,
+    sanitize_physical_table_references,
+)
 from app.utils.error_sanitizer import sanitize_error_message
 
 router = APIRouter(prefix="/history", tags=["History"])
@@ -52,17 +56,55 @@ class HistorySchema(BaseModel):
         from_attributes = True
 
 
+def _serialize_history_presentation(
+    row: QueryHistory,
+    authorized_tables: List[str],
+    user_id: str,
+) -> dict:
+    """Builds a user-facing QueryHistory representation using only logical table names."""
+    logical_table = resolve_logical_table_name(
+        row.table_name,
+        authorized_tables=authorized_tables,
+        user_id=user_id,
+        strict=False,
+        fallback_label="Unavailable Dataset",
+    )
+    safe_sql = sanitize_physical_table_references(
+        row.generated_sql,
+        authorized_tables=authorized_tables,
+        user_id=user_id,
+    )
+    safe_summary = sanitize_physical_table_references(
+        row.summary,
+        authorized_tables=authorized_tables,
+        user_id=user_id,
+    )
+    return {
+        "id": row.id,
+        "user_id": row.user_id,
+        "table_name": logical_table,
+        "question": row.question,
+        "generated_sql": safe_sql or "",
+        "summary": safe_summary or "",
+        "result_count": row.result_count,
+        "result_json": row.result_json,
+        "timestamp": row.timestamp,
+    }
+
+
 @router.get("", response_model=List[HistorySchema])
 def get_history(
     user_id: str = Depends(get_current_user_id),
     db: Session = Depends(get_db)
 ):
-    return (
+    rows = (
         db.query(QueryHistory)
         .filter(QueryHistory.user_id == user_id)
         .order_by(QueryHistory.timestamp.desc())
         .all()
     )
+    user_datasets = get_user_datasets(user_id)
+    return [_serialize_history_presentation(r, user_datasets, user_id) for r in rows]
 
 
 @router.post("", response_model=HistorySchema)
@@ -73,12 +115,18 @@ def create_history_item(
 ):
     # Validate table ownership and reject system tables
     verified_table = resolve_and_authorize_dataset(user_id=user_id, requested_table_name=payload.table_name)
+    user_datasets = get_user_datasets(user_id)
+    safe_sql_to_store = sanitize_physical_table_references(
+        payload.generated_sql,
+        authorized_tables=user_datasets,
+        user_id=user_id,
+    ) or payload.generated_sql
 
     db_item = QueryHistory(
         user_id=user_id,
         table_name=verified_table,
         question=payload.question,
-        generated_sql=payload.generated_sql,
+        generated_sql=safe_sql_to_store,
         summary=payload.summary,
         result_count=payload.result_count,
         result_json=json.dumps(payload.records)
@@ -86,7 +134,7 @@ def create_history_item(
     db.add(db_item)
     db.commit()
     db.refresh(db_item)
-    return db_item
+    return _serialize_history_presentation(db_item, user_datasets, user_id)
 
 
 @router.post("/{id}/undo")
@@ -158,7 +206,12 @@ def undo_history_item(
     except HTTPException:
         raise
     except Exception as e:
-        # Log failure to Audit Logs
+        # Log failure to Audit Logs (keep internal raw detail sanitized of credentials, sanitized for user exception)
+        safe_err_msg = sanitize_physical_table_references(
+            sanitize_error_message(str(e)),
+            authorized_tables=user_datasets,
+            user_id=user_id,
+        ) or sanitize_error_message(str(e))
         try:
             db_log = AuditLog(
                 user_id=user_id,
@@ -174,7 +227,7 @@ def undo_history_item(
         except Exception as audit_err:
             print("Failed logging failed undo operation to audit log:", sanitize_error_message(str(audit_err)))
             
-        raise HTTPException(status_code=500, detail=f"Failed to undo database change: {sanitize_error_message(str(e))}")
+        raise HTTPException(status_code=500, detail=f"Failed to undo database change: {safe_err_msg}")
 
 
 @router.delete("/{id}")

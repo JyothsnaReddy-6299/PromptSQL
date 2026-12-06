@@ -91,7 +91,7 @@ export default function Hero({ onStartQuery }: HeroProps) {
           <span className="block text-[#34434C]">
             {displayText1}
             {typingPhase === "line1" && (
-              <span className="inline-block w-1 sm:w-1.5 h-[0.82em] bg-[#70A9AA] ml-1.5 animate-pulse align-middle" />
+              <span className="inline-block w-[2px] h-[0.82em] bg-[#70A9AA] ml-1.5 animate-pulse align-middle rounded-full" />
             )}
           </span>
           <span className="block mt-1 sm:mt-1.5 text-[#34434C]">
@@ -102,15 +102,9 @@ export default function Hero({ onStartQuery }: HeroProps) {
               </span>
             )}
             {(typingPhase === "line2" || typingPhase === "done") && (
-              <span className="inline-block w-1 sm:w-1.5 h-[0.82em] bg-[#70A9AA] ml-1.5 animate-pulse align-middle" />
+              <span className="inline-block w-[2px] h-[0.82em] bg-[#70A9AA] ml-1.5 animate-pulse align-middle rounded-full" />
             )}
           </span>
-          {/* Short, thin teal underline below the second line */}
-          <span
-            className={`block w-16 sm:w-24 h-0.5 sm:h-1 bg-[#70A9AA] rounded-full mx-auto mt-3.5 transition-opacity duration-700 ${
-              typingPhase === "done" ? "opacity-100" : "opacity-0"
-            }`}
-          />
         </h1>
 
         {/* Subtitle */}

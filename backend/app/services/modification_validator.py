@@ -18,7 +18,8 @@ def validate_modification_sql(
     sql: str,
     table_name: str,
     intent: str,
-    authorized_tables: Optional[Collection[str]] = None
+    authorized_tables: Optional[Collection[str]] = None,
+    display_table_name: Optional[str] = None,
 ) -> dict:
     """
     Validates a generated modification query using AST parsing via SQLGlot,
@@ -30,6 +31,7 @@ def validate_modification_sql(
     5. Strict DDL policies (rejection of multi-table or database-level DROP/TRUNCATE).
     6. Safety warnings for unbounded UPDATE/DELETE and irreversible DDL operations.
     """
+    safe_display_name = (display_table_name or table_name).strip().strip("`")
     if not sql or not sql.strip():
         return {"valid": False, "error": "SQL statement cannot be empty."}
 
@@ -165,7 +167,7 @@ def validate_modification_sql(
         if not primary_table_found:
             return {
                 "valid": False,
-                "error": f"Query does not target the active table '{table_name}'."
+                "error": f"Query does not target the active table '{safe_display_name}'."
             }
 
     # 4. Specific DDL Safety Checks
@@ -190,7 +192,7 @@ def validate_modification_sql(
         if is_system_table(table_name):
             return {"valid": False, "error": "Dropping system tables is strictly prohibited."}
 
-        warning = f"CRITICAL: Irreversible DDL operation. Dropping table '{table_name}' will permanently destroy all records and table structure. MySQL DDL commits immediately and cannot be rolled back."
+        warning = f"CRITICAL: Irreversible DDL operation. Dropping table '{safe_display_name}' will permanently destroy all records and table structure. MySQL DDL commits immediately and cannot be rolled back."
 
     elif intent == "TRUNCATE":
         if len(referenced_tables) != 1:
@@ -202,10 +204,10 @@ def validate_modification_sql(
         if is_system_table(table_name):
             return {"valid": False, "error": "Truncating system tables is strictly prohibited."}
 
-        warning = f"CRITICAL: Irreversible DDL operation. Truncating table '{table_name}' will permanently delete all records. MySQL DDL commits immediately and cannot be rolled back."
+        warning = f"CRITICAL: Irreversible DDL operation. Truncating table '{safe_display_name}' will permanently delete all records. MySQL DDL commits immediately and cannot be rolled back."
 
     elif intent == "ALTER":
-        warning = f"Notice: MySQL DDL operation. Altering table structure of '{table_name}' commits immediately and cannot be rolled back."
+        warning = f"Notice: MySQL DDL operation. Altering table structure of '{safe_display_name}' commits immediately and cannot be rolled back."
 
     elif intent == "CREATE":
         match = re.search(r"create\s+table\s+(?:if\s+not\s+exists\s+)?`?([a-zA-Z0-9_\s-]+)`?", sql_clean, re.IGNORECASE)
@@ -236,7 +238,7 @@ def validate_modification_sql(
                 if col_name not in col_set:
                     return {
                         "valid": False,
-                        "error": f"Column `{col.name}` does not exist in schema of table '{table_name}'."
+                        "error": f"Column `{col.name}` does not exist in schema of table '{safe_display_name}'."
                     }
         except Exception:
             pass

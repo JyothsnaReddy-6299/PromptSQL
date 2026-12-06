@@ -1,6 +1,11 @@
 import time
+from typing import Optional
 from sqlalchemy import text
 from app.database.connection import engine
+from app.services.table_translator import (
+    resolve_logical_table_name,
+    sanitize_physical_table_references,
+)
 
 
 def extract_first_insert_identity(sql: str) -> tuple:
@@ -115,7 +120,12 @@ def generate_undo_sql(intent: str, table_name: str, records_before: list, record
     return None
 
 
-def execute_modification(sql: str, table_name: str, intent: str) -> dict:
+def execute_modification(
+    sql: str,
+    table_name: str,
+    intent: str,
+    friendly_name: Optional[str] = None,
+) -> dict:
     """
     Executes a DML or DDL query with strict separation of execution policies:
 
@@ -145,7 +155,13 @@ def execute_modification(sql: str, table_name: str, intent: str) -> dict:
                 conn.commit()
 
             elapsed_time_ms = (time.time() - start_time) * 1000
-            ai_message = generate_confirmation_message(intent, table_name, 0, sql)
+            ai_message = generate_confirmation_message(
+                intent,
+                table_name,
+                0,
+                sql,
+                friendly_name=friendly_name,
+            )
 
             return {
                 "success": True,
@@ -161,7 +177,12 @@ def execute_modification(sql: str, table_name: str, intent: str) -> dict:
             }
         except Exception as ddl_err:
             elapsed_time_ms = (time.time() - start_time) * 1000
-            err_msg = str(ddl_err)
+            logical = friendly_name or resolve_logical_table_name(table_name)
+            err_msg = sanitize_physical_table_references(
+                str(ddl_err),
+                physical_table_name=table_name,
+                logical_table_name=logical,
+            ) or str(ddl_err)
             return {
                 "success": False,
                 "policy": "DDL",
@@ -261,7 +282,13 @@ def execute_modification(sql: str, table_name: str, intent: str) -> dict:
             records_after = records if intent == "INSERT" else []
             undo_sql = generate_undo_sql(intent, table_name, records_before, records_after)
 
-        ai_message = generate_confirmation_message(intent, table_name, rows_affected, sql)
+        ai_message = generate_confirmation_message(
+            intent,
+            table_name,
+            rows_affected,
+            sql,
+            friendly_name=friendly_name,
+        )
 
         return {
             "success": True,
@@ -277,7 +304,12 @@ def execute_modification(sql: str, table_name: str, intent: str) -> dict:
         }
     except Exception as dml_err:
         elapsed_time_ms = (time.time() - start_time) * 1000
-        err_msg = str(dml_err)
+        logical = friendly_name or resolve_logical_table_name(table_name)
+        err_msg = sanitize_physical_table_references(
+            str(dml_err),
+            physical_table_name=table_name,
+            logical_table_name=logical,
+        ) or str(dml_err)
         return {
             "success": False,
             "policy": "DML",
@@ -292,8 +324,14 @@ def execute_modification(sql: str, table_name: str, intent: str) -> dict:
         }
 
 
-def generate_confirmation_message(intent: str, table_name: str, rows_affected: int, sql: str) -> str:
-    friendly_name = table_name.split("_usr_")[0] if "_usr_" in table_name else table_name
+def generate_confirmation_message(
+    intent: str,
+    table_name: str,
+    rows_affected: int,
+    sql: str,
+    friendly_name: Optional[str] = None,
+) -> str:
+    friendly_name = friendly_name or resolve_logical_table_name(table_name)
 
     if rows_affected == 0 and intent in ["UPDATE", "DELETE"]:
         sql_lower = sql.lower()

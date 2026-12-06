@@ -141,7 +141,7 @@ export default function AuditManager() {
                   <td className="px-4 py-3.5 whitespace-nowrap text-[#241C20] font-bold">
                     <div className="flex items-center gap-1">
                       <Database size={11} className="text-[#6F6A67]" />
-                      <span>{log.table_name.split("_usr_")[0]}</span>
+                      <span>{log.table_name}</span>
                     </div>
                   </td>
 

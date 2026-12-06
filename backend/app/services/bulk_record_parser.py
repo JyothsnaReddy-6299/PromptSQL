@@ -70,50 +70,123 @@ def resolve_target_table_from_prompt(
     """
     Identifies the intended target table from prompt text, authorized user datasets,
     and active dataset context.
-    Returns: (resolved_physical_table, error_or_clarification_type, matching_options)
+
+    Priority rules:
+    1. Reject cross-tenant `_usr_<id>` references immediately.
+    2. Use explicit dataset targeting references in the prompt (longest-first non-overlapping
+       match, never matching a shorter dataset as a substring of another dataset name).
+    3. Otherwise respect the active authorized dataset (`current_active_table`).
+    4. Fall back to single-dataset default or ask clarification when ambiguous.
     """
+    from app.services.table_translator import resolve_logical_table_name
+
     clean_q = question.strip()
 
     # 1. Check for cross-tenant attempts (referencing other tenants' _usr_ suffixes)
-    other_tenant_matches = re.findall(r"\b([a-zA-Z0-9_]+_usr_[a-zA-Z0-9]+)\b", clean_q, re.IGNORECASE)
+    other_tenant_matches = re.findall(r"(?<![a-zA-Z0-9_])([a-zA-Z0-9_\(\)-]+_usr_[a-zA-Z0-9_]+)(?![a-zA-Z0-9_])", clean_q, re.IGNORECASE)
     suffix = f"_{user_id}"
     for match in other_tenant_matches:
-        if not match.endswith(suffix):
+        if not match.lower().endswith(suffix.lower()):
             return None, "cross_tenant_denied", [match]
 
-    # 2. Check which authorized user datasets are explicitly mentioned in prompt
-    matching_tables = []
+    # Build authoritative (physical, logical) pairs sorted longest logical name first
+    dataset_pairs: List[Tuple[str, str]] = []
     for tbl in user_datasets:
-        friendly = tbl.split(suffix)[0] if tbl.endswith(suffix) else tbl
-        # Match word boundaries for friendly name or full physical name
-        pattern = rf"\b{re.escape(friendly)}\b|\b{re.escape(tbl)}\b"
-        if re.search(pattern, clean_q, re.IGNORECASE):
-            matching_tables.append(tbl)
+        logical = resolve_logical_table_name(
+            tbl,
+            authorized_tables=user_datasets,
+            user_id=user_id,
+            strict=True,
+        )
+        dataset_pairs.append((tbl, logical))
+    dataset_pairs.sort(key=lambda pair: len(pair[1]), reverse=True)
 
-    if len(matching_tables) == 1:
-        return matching_tables[0], None, None
+    # Resolve active table against authorized list if provided
+    verified_active: Optional[str] = None
+    if current_active_table:
+        act_clean = current_active_table.strip().strip("`")
+        for phys, logical in dataset_pairs:
+            if act_clean.lower() in (phys.lower(), logical.lower()):
+                verified_active = phys
+                break
 
-    if len(matching_tables) > 1:
-        # Prompt mentions multiple authorized tables -> Ambiguous!
+    def _find_non_overlapping_matches(require_targeting_context: bool) -> List[str]:
+        matched_physical: List[str] = []
+        occupied_spans: List[Tuple[int, int]] = []
+
+        def _overlaps(s: int, e: int) -> bool:
+            return any(not (e <= os_ or s >= oe_) for os_, oe_ in occupied_spans)
+
+        for phys, logical in dataset_pairs:
+            name_alt = rf"`?{re.escape(logical)}`?|(?<!\w)`?{re.escape(phys)}`?"
+            if require_targeting_context:
+                # Match explicit table references: backticked/quoted OR preceded by table-targeting clause/conjunction
+                patterns = [
+                    rf"`({re.escape(logical)}|{re.escape(phys)})`",
+                    rf"(?i)\b(?:from|in|into|to|on|table|dataset)\s+(?:both\s+|the\s+)?(?:table\s+|dataset\s+)?({re.escape(logical)}|{re.escape(phys)})(?![a-zA-Z0-9_\(\)-])",
+                    rf"(?i)\b(?:both|between)\s+(?:the\s+)?[a-zA-Z0-9_\(\)-]+\s+(?:and|,)\s+({re.escape(logical)}|{re.escape(phys)})(?![a-zA-Z0-9_\(\)-])",
+                ]
+            else:
+                patterns = [
+                    rf"(?<![a-zA-Z0-9_\(\)-])({name_alt})(?![a-zA-Z0-9_\(\)-])",
+                ]
+
+            found_here = False
+            for pat in patterns:
+                for m in re.finditer(pat, clean_q, re.IGNORECASE):
+                    span_s, span_e = m.span(m.lastindex or 0)
+                    if not _overlaps(span_s, span_e):
+                        occupied_spans.append((span_s, span_e))
+                        found_here = True
+                        break
+                if found_here:
+                    break
+            if found_here:
+                matched_physical.append(phys)
+
+        return matched_physical
+
+    # 2. Check explicit dataset targeting references first (handles override even when active table is set)
+    explicit_matches = _find_non_overlapping_matches(require_targeting_context=True)
+    if len(explicit_matches) == 1:
+        return explicit_matches[0], None, None
+    if len(explicit_matches) > 1:
         friendly_options = [
-            t.split(suffix)[0] if t.endswith(suffix) else t
-            for t in matching_tables
+            next(l for p, l in dataset_pairs if p == tbl)
+            for tbl in explicit_matches
         ]
         return None, "ambiguous", friendly_options
 
-    # 3. No table mentioned explicitly: fall back to current active table
-    if current_active_table and current_active_table in user_datasets:
-        return current_active_table, None, None
+    # 3. Respect active authorized dataset when prompt contains no explicit dataset override
+    if verified_active:
+        return verified_active, None, None
 
-    # 4. If only one authorized dataset exists, use it
+    # 4. No active dataset: check unquoted standalone mentions (catching prefix ambiguity like `orders` vs `orders_(2)`)
+    general_matches = _find_non_overlapping_matches(require_targeting_context=False)
+    if len(general_matches) == 1:
+        chosen_phys = general_matches[0]
+        chosen_logical = next(l for p, l in dataset_pairs if p == chosen_phys)
+        sibling_matches = [
+            l for _p, l in dataset_pairs
+            if l.lower() == chosen_logical.lower() or l.lower().startswith(f"{chosen_logical.lower()}_") or l.lower().startswith(f"{chosen_logical.lower()}(")
+        ]
+        if len(sibling_matches) > 1:
+            return None, "ambiguous", sibling_matches
+        return chosen_phys, None, None
+
+    if len(general_matches) > 1:
+        friendly_options = [
+            next(l for p, l in dataset_pairs if p == tbl)
+            for tbl in general_matches
+        ]
+        return None, "ambiguous", friendly_options
+
+    # 5. If only one authorized dataset exists, use it
     if len(user_datasets) == 1:
         return user_datasets[0], None, None
 
-    # 5. Otherwise ambiguous / no dataset specified
-    friendly_all = [
-        t.split(suffix)[0] if t.endswith(suffix) else t
-        for t in user_datasets
-    ]
+    # 6. Otherwise ambiguous / no dataset specified
+    friendly_all = [l for _p, l in dataset_pairs]
     return None, "ambiguous", friendly_all
 
 
