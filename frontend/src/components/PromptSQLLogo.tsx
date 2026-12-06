@@ -23,56 +23,56 @@ export const PromptSQLSymbol: React.FC<PromptSQLSymbolProps> = ({
       <ellipse
         cx="32"
         cy="32"
-        rx="11.5"
+        rx="13"
         ry="27.5"
         stroke="#0DA4AA"
-        strokeWidth="2.3"
+        strokeWidth="2"
       />
       <ellipse
         cx="32"
         cy="32"
-        rx="11.5"
+        rx="13"
         ry="27.5"
         transform="rotate(60 32 32)"
         stroke="#0DA4AA"
-        strokeWidth="2.3"
+        strokeWidth="2"
       />
       <ellipse
         cx="32"
         cy="32"
-        rx="11.5"
+        rx="13"
         ry="27.5"
         transform="rotate(-60 32 32)"
         stroke="#0DA4AA"
-        strokeWidth="2.3"
+        strokeWidth="2"
       />
 
-      {/* Inner stacked database cylinder */}
+      {/* Inner stacked database cylinder (centered with clear padding) */}
       <ellipse
         cx="32"
-        cy="24.5"
-        rx="6.2"
-        ry="2.4"
+        cy="27.2"
+        rx="4.6"
+        ry="1.7"
         stroke="#0DA4AA"
-        strokeWidth="1.9"
+        strokeWidth="1.6"
       />
       <path
-        d="M25.8 24.5V39.5C25.8 40.8255 28.5758 41.9 32 41.9C35.4242 41.9 38.2 40.8255 38.2 39.5V24.5"
+        d="M27.4 27.2V36.8A4.6 1.7 0 0 0 36.6 36.8V27.2"
         stroke="#0DA4AA"
-        strokeWidth="1.9"
+        strokeWidth="1.6"
         strokeLinecap="round"
         strokeLinejoin="round"
       />
       <path
-        d="M25.8 29.5C25.8 30.8255 28.5758 31.9 32 31.9C35.4242 31.9 38.2 30.8255 38.2 29.5"
+        d="M27.4 30.4A4.6 1.7 0 0 0 36.6 30.4"
         stroke="#0DA4AA"
-        strokeWidth="1.9"
+        strokeWidth="1.6"
         strokeLinecap="round"
       />
       <path
-        d="M25.8 34.5C25.8 35.8255 28.5758 36.9 32 36.9C35.4242 36.9 38.2 35.8255 38.2 34.5"
+        d="M27.4 33.6A4.6 1.7 0 0 0 36.6 33.6"
         stroke="#0DA4AA"
-        strokeWidth="1.9"
+        strokeWidth="1.6"
         strokeLinecap="round"
       />
     </svg>
